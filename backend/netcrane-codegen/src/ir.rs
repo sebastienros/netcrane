@@ -121,18 +121,18 @@ pub enum NcirInst {
     GlobalAddr { dst: u32, name: String },
     FuncAddr { dst: u32, name: String },
 
-    // Memory loads & stores
-    Load { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    SLoad8 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    ULoad8 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    SLoad16 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    ULoad16 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    SLoad32 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    ULoad32 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    Store { val: u32, addr: u32, #[serde(default)] offset: i32 },
-    Store8 { val: u32, addr: u32, #[serde(default)] offset: i32 },
-    Store16 { val: u32, addr: u32, #[serde(default)] offset: i32 },
-    Store32 { val: u32, addr: u32, #[serde(default)] offset: i32 },
+    // Memory loads & stores (flags: bit 0 = readonly, bit 1 = notrap, bit 2 = can_move)
+    Load { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    SLoad8 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    ULoad8 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    SLoad16 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    ULoad16 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    SLoad32 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    ULoad32 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    Store { val: u32, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    Store8 { val: u32, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    Store16 { val: u32, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    Store32 { val: u32, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
 
     // Integer arithmetic & bitwise
     IAdd { dst: u32, a: u32, b: u32 },

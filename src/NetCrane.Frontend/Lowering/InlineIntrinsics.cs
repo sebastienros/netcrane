@@ -376,8 +376,8 @@ public static class InlineIntrinsics
                         fn.Store32(fn.Icon(NcirType.I32, 0), self, lenOff);
                         fn.Jump(bDone);
                         fn.SwitchToBlock(bNonNull);
-                        fn.Store(fn.Load(NcirType.Ptr, arr, TargetLayoutEngine.ArrayDataPointerOffset), self, refOff);
-                        fn.Store32(fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset), self, lenOff);
+                        fn.Store(fn.Load(NcirType.Ptr, arr, TargetLayoutEngine.ArrayDataPointerOffset, NcirMemFlags.ReadOnly), self, refOff);
+                        fn.Store32(fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset, NcirMemFlags.ReadOnly), self, lenOff);
                         fn.Jump(bDone);
                         fn.SwitchToBlock(bDone);
                     }
@@ -394,13 +394,13 @@ public static class InlineIntrinsics
             switch (name)
             {
                 case "get_Length":
-                    return fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset);
+                    return fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset, NcirMemFlags.ReadOnly);
                 case "GetRawStringData":
                     return fn.BinOp("i_add", str, fn.Icon(NcirType.Ptr, TargetLayoutEngine.StringDataOffset));
                 case "get_Chars":
                 {
                     uint idx = args[0];
-                    uint len = fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset);
+                    uint len = fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset, NcirMemFlags.ReadOnly);
                     var bOk = fn.CreateBlock();
                     var bOob = fn.CreateBlock();
                     fn.BrIf(fn.ICmp("ult", idx, len), bOk, bOob);
@@ -420,7 +420,7 @@ public static class InlineIntrinsics
         {
             uint arr = thisVal!.Value;
             if (emitNullCheckOnThis) EmitInlineNullCheck(ctx, fn, arr);
-            return fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset);
+            return fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset, NcirMemFlags.ReadOnly);
         }
 
         // 7. BitOperations

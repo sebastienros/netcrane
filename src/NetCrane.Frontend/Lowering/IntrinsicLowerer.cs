@@ -226,13 +226,13 @@ public static class IntrinsicLowerer
             switch (name)
             {
                 case "get_Length":
-                    fn.Return(fn.Load(NcirType.I32, fn.UseVar(pVars[0]), TargetLayoutEngine.StringLengthOffset));
+                    fn.Return(fn.Load(NcirType.I32, fn.UseVar(pVars[0]), TargetLayoutEngine.StringLengthOffset, NcirMemFlags.ReadOnly));
                     break;
                 case "get_Chars":
                 {
                     uint str = fn.UseVar(pVars[0]);
                     uint idx = fn.UseVar(pVars[1]);
-                    uint len = fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset);
+                    uint len = fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset, NcirMemFlags.ReadOnly);
                     var bOk = fn.CreateBlock();
                     var bOob = fn.CreateBlock();
                     fn.BrIf(fn.ICmp("ult", idx, len), bOk, bOob);
@@ -280,7 +280,7 @@ public static class IntrinsicLowerer
             if (name == "GetType")
             {
                 uint obj = fn.UseVar(pVars[0]);
-                uint tid = fn.Load(NcirType.I32, obj, 0);
+                uint tid = fn.Load(NcirType.I32, obj, 0, NcirMemFlags.ReadOnly);
                 uint typeObj = fn.Call("get_type_object", true, tid, fn.Icon(NcirType.I32, ctx.GetTypeId(ctx.Universe.RuntimeTypeType)))!.Value;
                 fn.Return(typeObj);
             }
@@ -328,10 +328,10 @@ public static class IntrinsicLowerer
                 case "get_FullName":
                 {
                     uint thisObj = fn.UseVar(pVars[0]);
-                    uint tid = fn.Load(NcirType.I32, thisObj, TargetLayoutEngine.ObjectHeaderSize);
+                    uint tid = fn.Load(NcirType.I32, thisObj, TargetLayoutEngine.ObjectHeaderSize, NcirMemFlags.ReadOnly);
                     string tbl = name == "get_Name" ? ctx.EnsureTypeNameTable() : ctx.EnsureTypeFullNameTable();
                     uint off = fn.BinOp("i_mul", fn.Conv("u_extend", NcirType.Ptr, tid), fn.Icon(NcirType.Ptr, 8));
-                    uint strPtr = fn.Load(NcirType.Ptr, fn.BinOp("i_add", fn.GlobalAddr(tbl), off), 0);
+                    uint strPtr = fn.Load(NcirType.Ptr, fn.BinOp("i_add", fn.GlobalAddr(tbl), off), 0, NcirMemFlags.RodataTable);
                     fn.Return(strPtr);
                     break;
                 }

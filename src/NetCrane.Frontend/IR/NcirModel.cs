@@ -17,6 +17,20 @@ public enum NcirType : byte
     Ptr = 6
 }
 
+[Flags]
+public enum NcirMemFlags : byte
+{
+    None = 0,
+    /// <summary>Memory location is immutable; enables Cranelift GVN/CSE across intervening stores.</summary>
+    ReadOnly = 1,
+    /// <summary>Address is guaranteed valid and will not trap (stack slots, globals, rodata tables).</summary>
+    NoTrap = 2,
+    /// <summary>Memory op may be moved across control flow/traps (use only on unconditionally valid rodata/globals).</summary>
+    CanMove = 4,
+    /// <summary>Shortcut for unconditionally valid read-only static tables (vtables, delegate tables).</summary>
+    RodataTable = ReadOnly | NoTrap | CanMove
+}
+
 public static class NcirTypeExtensions
 {
     public static string ToWireName(this NcirType ty) => ty switch
@@ -263,29 +277,29 @@ public sealed class NcirFunction
         return d;
     }
 
-    public uint Load(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.Load, ty, addr, offset);
-    public uint SLoad8(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.SLoad8, ty, addr, offset);
-    public uint ULoad8(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.ULoad8, ty, addr, offset);
-    public uint SLoad16(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.SLoad16, ty, addr, offset);
-    public uint ULoad16(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.ULoad16, ty, addr, offset);
-    public uint SLoad32(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.SLoad32, ty, addr, offset);
-    public uint ULoad32(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.ULoad32, ty, addr, offset);
+    public uint Load(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.Load, ty, addr, offset, flags);
+    public uint SLoad8(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.SLoad8, ty, addr, offset, flags);
+    public uint ULoad8(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.ULoad8, ty, addr, offset, flags);
+    public uint SLoad16(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.SLoad16, ty, addr, offset, flags);
+    public uint ULoad16(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.ULoad16, ty, addr, offset, flags);
+    public uint SLoad32(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.SLoad32, ty, addr, offset, flags);
+    public uint ULoad32(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.ULoad32, ty, addr, offset, flags);
 
-    private uint EmitLoad(NcirOp op, NcirType ty, uint addr, int offset)
+    private uint EmitLoad(NcirOp op, NcirType ty, uint addr, int offset, NcirMemFlags flags)
     {
         uint d = NextVal();
-        Emit(new NcirInst { Op = op, Type = ty, A = d, B = addr, C = unchecked((uint)offset) });
+        Emit(new NcirInst { Op = op, Type = ty, Aux = (byte)flags, A = d, B = addr, C = unchecked((uint)offset) });
         return d;
     }
 
-    public void Store(uint val, uint addr, int offset = 0) => EmitStore(NcirOp.Store, val, addr, offset);
-    public void Store8(uint val, uint addr, int offset = 0) => EmitStore(NcirOp.Store8, val, addr, offset);
-    public void Store16(uint val, uint addr, int offset = 0) => EmitStore(NcirOp.Store16, val, addr, offset);
-    public void Store32(uint val, uint addr, int offset = 0) => EmitStore(NcirOp.Store32, val, addr, offset);
+    public void Store(uint val, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitStore(NcirOp.Store, val, addr, offset, flags);
+    public void Store8(uint val, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitStore(NcirOp.Store8, val, addr, offset, flags);
+    public void Store16(uint val, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitStore(NcirOp.Store16, val, addr, offset, flags);
+    public void Store32(uint val, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitStore(NcirOp.Store32, val, addr, offset, flags);
 
-    private void EmitStore(NcirOp op, uint val, uint addr, int offset)
+    private void EmitStore(NcirOp op, uint val, uint addr, int offset, NcirMemFlags flags)
     {
-        Emit(new NcirInst { Op = op, A = val, B = addr, C = unchecked((uint)offset) });
+        Emit(new NcirInst { Op = op, Aux = (byte)flags, A = val, B = addr, C = unchecked((uint)offset) });
     }
 
     public uint BinOp(string op, uint a, uint b)
@@ -575,12 +589,12 @@ public sealed class NcirModule
 
         using var bw = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
 
-        // Header: magic "NCIR", version 1, pointer_size, opt_level
+        // Header: magic "NCIR", version 2, pointer_size, opt_level
         bw.Write((byte)'N');
         bw.Write((byte)'C');
         bw.Write((byte)'I');
         bw.Write((byte)'R');
-        bw.Write((byte)1);
+        bw.Write((byte)2);
         bw.Write(PointerSize);
         byte optCode = OptLevel switch
         {
@@ -687,12 +701,12 @@ public sealed class NcirModule
                         case NcirOp.ULoad16:
                         case NcirOp.SLoad32:
                         case NcirOp.ULoad32:
-                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); break;
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); bw.Write(ins.Aux); break;
                         case NcirOp.Store:
                         case NcirOp.Store8:
                         case NcirOp.Store16:
                         case NcirOp.Store32:
-                            bw.Write(ins.A); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); break;
+                            bw.Write(ins.A); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); bw.Write(ins.Aux); break;
                         case NcirOp.IAdd: case NcirOp.ISub: case NcirOp.IMul:
                         case NcirOp.SDiv: case NcirOp.UDiv: case NcirOp.SRem: case NcirOp.URem:
                         case NcirOp.Band: case NcirOp.Bor: case NcirOp.Bxor:
@@ -822,10 +836,12 @@ public sealed class NcirModule
             case NcirOp.SLoad16: case NcirOp.ULoad16: case NcirOp.SLoad32: case NcirOp.ULoad32:
                 w.WriteNumber("dst", ins.A); w.WriteString("ty", ins.Type.ToWireName()); w.WriteNumber("addr", ins.B);
                 if (ins.C != 0) w.WriteNumber("offset", unchecked((int)ins.C));
+                if (ins.Aux != 0) w.WriteNumber("flags", ins.Aux);
                 break;
             case NcirOp.Store: case NcirOp.Store8: case NcirOp.Store16: case NcirOp.Store32:
                 w.WriteNumber("val", ins.A); w.WriteNumber("addr", ins.B);
                 if (ins.C != 0) w.WriteNumber("offset", unchecked((int)ins.C));
+                if (ins.Aux != 0) w.WriteNumber("flags", ins.Aux);
                 break;
             case NcirOp.IAdd: case NcirOp.ISub: case NcirOp.IMul:
             case NcirOp.SDiv: case NcirOp.UDiv: case NcirOp.SRem: case NcirOp.URem:

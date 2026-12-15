@@ -37,13 +37,19 @@ public sealed class CompilationContext
     private readonly Dictionary<FieldDesc, string> _staticFieldSymbols = new();
     private readonly Dictionary<DefinedTypeDesc, string> _cctorGuardSymbols = new();
     private readonly Dictionary<MethodDesc, string> _dispatchStubSymbols = new();
+    private readonly Dictionary<MethodDesc, int> _vtableSlots = new();
+    private readonly List<MethodDesc> _vtableSlotMethods = new();
+    private readonly Dictionary<MethodDesc, string> _unboxThunkSymbols = new();
     private readonly Dictionary<MethodDesc, string> _delegateTrampolineSymbols = new();
     private readonly Dictionary<string, string> _coldThrowHelpers = new(StringComparer.Ordinal);
     private readonly HashSet<string> _emittedStaticFieldData = new(StringComparer.Ordinal);
 
+    public int VTableSlotCount => _vtableSlotMethods.Count;
+
     public const string TypeTableSymbol = "nc_runtime_type_table";
     public const string StaticTypeObjectsSymbol = "nc_static_type_objects";
     public const string DelegateTableSymbol = "nc_delegate_trampolines";
+    public const string VTableByTypeSymbol = "nc_vtable_by_type";
     public const string PreallocatedOomSymbol = "nc_preallocated_oom";
 
     public static string SetjmpSymbolName =>
@@ -589,14 +595,145 @@ public sealed class CompilationContext
             EmitDelegateTrampolines();
         }
 
-        // 5. Emit finalizer dispatch function if any finalizers are reachable
+        // 5. Emit deduplicated O(1) vtable[slot] tables for all polymorphic virtual/interface calls
+        if (_vtableSlotMethods.Count > 0)
+        {
+            EmitVTables();
+        }
+
+        // 6. Emit finalizer dispatch function if any finalizers are reachable
         if (World.Finalizers.Count > 0)
         {
             EmitFinalizerDispatcher();
         }
 
-        // 6. Emit netcrane_managed_main (exported C entry point called from netcrane_native.c's main())
+        // 7. Emit netcrane_managed_main (exported C entry point called from netcrane_native.c's main())
         EmitManagedMain();
+    }
+
+    private int GetOrAssignVTableSlot(MethodDesc vcall)
+    {
+        if (_vtableSlots.TryGetValue(vcall, out int slot)) return slot;
+        slot = _vtableSlotMethods.Count;
+        _vtableSlots[vcall] = slot;
+        _vtableSlotMethods.Add(vcall);
+        return slot;
+    }
+
+    private string GetOrCreateUnboxThunk(MethodDesc valueTypeImpl)
+    {
+        if (_unboxThunkSymbols.TryGetValue(valueTypeImpl, out var sym)) return sym;
+        sym = $"nc_unbox_{valueTypeImpl.SymbolName}";
+        _unboxThunkSymbols[valueTypeImpl] = sym;
+
+        var (paramTypes, returnTypes) = GetManagedSignature(valueTypeImpl);
+        var fn = new NcirFunction { Name = sym };
+        foreach (var p in paramTypes) fn.Params.Add(p);
+        foreach (var r in returnTypes) fn.Returns.Add(r);
+        for (int i = 0; i < paramTypes.Length; i++) fn.DeclareVar(paramTypes[i]);
+
+        var b0 = fn.CreateBlock();
+        fn.SwitchToBlock(b0);
+
+        var vl = Layout.GetLayout(valueTypeImpl.DeclaringType);
+        uint[] callArgs = new uint[paramTypes.Length];
+        callArgs[0] = fn.BinOp("i_add", fn.UseVar(0), fn.Icon(NcirType.Ptr, vl.BoxedPayloadOffset));
+        for (int i = 1; i < paramTypes.Length; i++) callArgs[i] = fn.UseVar((uint)i);
+
+        if (returnTypes.Length > 0)
+        {
+            uint rv = fn.Call(valueTypeImpl.SymbolName, true, callArgs)!.Value;
+            fn.Return(rv);
+        }
+        else
+        {
+            fn.Call(valueTypeImpl.SymbolName, false, callArgs);
+            fn.Return();
+        }
+
+        Module.Functions.Add(fn);
+        return sym;
+    }
+
+    private bool SignaturesMatch(NcirType[] pA, NcirType[] rA, MethodDesc impl)
+    {
+        var (pB, rB) = GetManagedSignature(impl);
+        if (pA.Length != pB.Length || rA.Length != rB.Length) return false;
+        for (int i = 0; i < pA.Length; i++) if (pA[i] != pB[i]) return false;
+        for (int i = 0; i < rA.Length; i++) if (rA[i] != rB[i]) return false;
+        return true;
+    }
+
+    private void EmitVTables()
+    {
+        int slotCount = _vtableSlotMethods.Count;
+        // Build per-type slot vectors (only for concrete types participating in >= 1 polymorphic vcall)
+        var slotsByType = new Dictionary<int, string?[]>();
+
+        for (int slot = 0; slot < slotCount; slot++)
+        {
+            var vcall = _vtableSlotMethods[slot];
+            if (!World.DispatchMap.TryGetValue(vcall, out var targets)) continue;
+            foreach (var (concreteType, impl) in targets)
+            {
+                int cid = TryGetTypeId(concreteType);
+                if (cid <= 0) continue;
+                if (!slotsByType.TryGetValue(cid, out var arr))
+                {
+                    arr = new string?[slotCount];
+                    slotsByType[cid] = arr;
+                }
+                arr[slot] = impl.DeclaringType.IsValueType
+                    ? GetOrCreateUnboxThunk(impl)
+                    : impl.SymbolName;
+            }
+        }
+
+        // Deduplicate identical vtable arrays across types sharing the same dispatch targets
+        var keyToVtSym = new Dictionary<string, string>(StringComparer.Ordinal);
+        var typeToVtSym = new Dictionary<int, string>();
+        int nextVtIdx = 0;
+
+        foreach (var (cid, arr) in slotsByType.OrderBy(kv => kv.Key))
+        {
+            string key = string.Join('|', arr.Select(s => s ?? string.Empty));
+            if (!keyToVtSym.TryGetValue(key, out string? vtSym))
+            {
+                vtSym = $"nc_vt_{nextVtIdx++}";
+                keyToVtSym[key] = vtSym;
+
+                var vtObj = new NcirDataObject
+                {
+                    Name = vtSym,
+                    Writable = false,
+                    Align = 8,
+                    Bytes = new byte[slotCount * 8]
+                };
+                for (int s = 0; s < slotCount; s++)
+                {
+                    if (arr[s] is string targetSym)
+                    {
+                        vtObj.Relocs.Add(new NcirDataReloc((uint)(s * 8), "func", targetSym));
+                    }
+                }
+                Module.AddData(vtObj);
+            }
+            typeToVtSym[cid] = vtSym;
+        }
+
+        // Global lookup table indexed directly by semantic type_id: nc_vtable_by_type[type_id] -> nc_vt_*
+        var byTypeObj = new NcirDataObject
+        {
+            Name = VTableByTypeSymbol,
+            Writable = false,
+            Align = 8,
+            Bytes = new byte[TypeTable.Capacity * 8]
+        };
+        foreach (var (cid, vtSym) in typeToVtSym.OrderBy(kv => kv.Key))
+        {
+            byTypeObj.Relocs.Add(new NcirDataReloc((uint)(cid * 8), "data", vtSym));
+        }
+        Module.AddData(byTypeObj);
     }
 
     public string GetVirtualDispatchStub(MethodDesc vcall)
@@ -627,8 +764,6 @@ public sealed class CompilationContext
         fn.Trap(10);
 
         fn.SwitchToBlock(bNonNull);
-        uint actualTypeId = fn.Load(NcirType.I32, thisObj, 0);
-
         World.DispatchMap.TryGetValue(vcall, out var targets);
         targets ??= new List<(TypeDesc, MethodDesc)>();
 
@@ -639,6 +774,71 @@ public sealed class CompilationContext
         var byImpl = targets.GroupBy(t => t.Impl).ToList();
         var bMiss = fn.CreateBlock();
 
+        // Fast path 1: single implementation (e.g., boxed value type or inherited non-overridden method)
+        if (byImpl.Count == 1)
+        {
+            var impl = byImpl[0].Key;
+            uint[] callArgs = (uint[])forwardArgs.Clone();
+            if (impl.DeclaringType.IsValueType)
+            {
+                var vl = Layout.GetLayout(impl.DeclaringType);
+                callArgs[0] = fn.BinOp("i_add", callArgs[0], fn.Icon(NcirType.Ptr, vl.BoxedPayloadOffset));
+            }
+            if (returnTypes.Length > 0)
+            {
+                uint rv = fn.Call(impl.SymbolName, true, callArgs)!.Value;
+                fn.Return(rv);
+            }
+            else
+            {
+                fn.Call(impl.SymbolName, false, callArgs);
+                fn.Return();
+            }
+            Module.Functions.Add(fn);
+            return sym;
+        }
+
+        uint actualTypeId = fn.Load(NcirType.I32, thisObj, 0, NcirMemFlags.ReadOnly);
+
+        // Fast path 2: polymorphic (>= 3 implementations or >= 4 concrete types) with uniform ABI -> O(1) vtable[slot]!
+        bool canUseVTable = (byImpl.Count >= 3 || targets.Count >= 4) &&
+                            byImpl.All(g => SignaturesMatch(paramTypes, returnTypes, g.Key));
+        if (canUseVTable)
+        {
+            int slot = GetOrAssignVTableSlot(vcall);
+            uint tid64 = fn.Conv("u_extend", NcirType.Ptr, actualTypeId);
+            uint vtOff = fn.BinOp("ishl", tid64, fn.Icon(NcirType.Ptr, 3));
+            uint vtablePtr = fn.Load(NcirType.Ptr, fn.BinOp("i_add", fn.GlobalAddr(VTableByTypeSymbol), vtOff), 0, NcirMemFlags.RodataTable);
+
+            var bHasVt = fn.CreateBlock();
+            fn.BrIf(fn.ICmp("ne", vtablePtr, fn.Icon(NcirType.Ptr, 0)), bHasVt, bMiss);
+
+            fn.SwitchToBlock(bHasVt);
+            uint fnPtr = fn.Load(NcirType.Ptr, vtablePtr, slot * 8, NcirMemFlags.RodataTable);
+            var bHasFn = fn.CreateBlock();
+            fn.BrIf(fn.ICmp("ne", fnPtr, fn.Icon(NcirType.Ptr, 0)), bHasFn, bMiss);
+
+            fn.SwitchToBlock(bHasFn);
+            if (returnTypes.Length > 0)
+            {
+                uint rv = fn.CallIndirect(fnPtr, paramTypes, returnTypes[0], forwardArgs)!.Value;
+                fn.Return(rv);
+            }
+            else
+            {
+                fn.CallIndirect(fnPtr, paramTypes, null, forwardArgs);
+                fn.Return();
+            }
+
+            fn.SwitchToBlock(bMiss);
+            fn.Call("report_dispatch_miss", false);
+            fn.Trap(11);
+
+            Module.Functions.Add(fn);
+            return sym;
+        }
+
+        // Fast path 3: bimorphic (2 implementations, <= 3 concrete types) or fallback -> compact guarded compare
         foreach (var grp in byImpl)
         {
             var impl = grp.Key;

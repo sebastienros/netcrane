@@ -958,7 +958,8 @@ public sealed partial class MethodLowerer
                             }
                             if (isVirtual)
                             {
-                                if (ctx.World.DispatchMap.TryGetValue(target, out var impls) && impls.Count == 1 && !impls[0].ConcreteType.IsValueType)
+                                if (ctx.World.DispatchMap.TryGetValue(target, out var impls) && impls.Count >= 1 &&
+                                    impls.All(x => !x.ConcreteType.IsValueType && x.Impl.Equals(impls[0].Impl)))
                                 {
                                     target = impls[0].Impl;
                                 }

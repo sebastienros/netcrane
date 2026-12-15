@@ -2188,7 +2188,7 @@ public sealed partial class MethodLowerer
             {
                 var arr = Pop(stack);
                 EmitNullCheck(arr.Val, stack);
-                uint len = _fn.ULoad32(NcirType.Ptr, arr.Val, TargetLayoutEngine.ArrayLengthOffset);
+                uint len = _fn.ULoad32(NcirType.Ptr, arr.Val, TargetLayoutEngine.ArrayLengthOffset, NcirMemFlags.ReadOnly);
                 stack.Add(new(len, _u.IntPtrType));
                 break;
             }
@@ -2674,8 +2674,9 @@ public sealed partial class MethodLowerer
                     needNullCheck = true;
                 }
 
-                // Devirtualize if closed world has exactly 1 concrete implementation!
-                if (isVirtual && _ctx.World.DispatchMap.TryGetValue(target, out var impls) && impls.Count == 1 && !impls[0].ConcreteType.IsValueType)
+                // Devirtualize if all reachable concrete targets share a single non-value-type implementation!
+                if (isVirtual && _ctx.World.DispatchMap.TryGetValue(target, out var impls) && impls.Count >= 1 &&
+                    impls.All(x => !x.ConcreteType.IsValueType && x.Impl.Equals(impls[0].Impl)))
                 {
                     target = impls[0].Impl;
                     isVirtual = false;
@@ -2717,12 +2718,63 @@ public sealed partial class MethodLowerer
                     EmitNullCheck(thisVal.Value, stack);
                 }
 
-                string calleeSym = isVirtual ? _ctx.GetVirtualDispatchStub(target) : target.SymbolName;
-
                 bool skipSafepoint = _ehRegions.Length == 0 && (
                     (!isVirtual && (_ctx.NoGcMethods.Contains(target) || IsNeverReturningThrowHelper(target))) ||
                     (isVirtual && _ctx.World.DispatchMap.TryGetValue(target, out var vImpls) &&
                      vImpls.All(x => !x.ConcreteType.IsValueType && _ctx.NoGcMethods.Contains(x.Impl))));
+
+                // 3. Guarded inline bimorphic check when exactly 2 non-value-type concrete targets exist (eliminates stub hop)
+                if (isVirtual && _ctx.Module.OptLevel != "speed_and_size" &&
+                    thisVal.HasValue && !target.ReturnType.IsStruct &&
+                    _ctx.World.DispatchMap.TryGetValue(target, out var biImpls) &&
+                    biImpls.Count == 2 &&
+                    !biImpls[0].ConcreteType.IsValueType && !biImpls[1].ConcreteType.IsValueType &&
+                    !biImpls[0].Impl.Equals(biImpls[1].Impl))
+                {
+                    int cid0 = _ctx.TryGetTypeId(biImpls[0].ConcreteType);
+                    int cid1 = _ctx.TryGetTypeId(biImpls[1].ConcreteType);
+                    if (cid0 > 0 && cid1 > 0)
+                    {
+                        EmitNullCheck(thisVal.Value, stack);
+                        if (!skipSafepoint) FlushLiveStackRoots(stack);
+                        uint[] biArgs = BuildCallArgs(target, thisVal, rawArgs, sretAddr);
+                        uint actualTid = _fn.Load(NcirType.I32, thisVal.Value, 0, NcirMemFlags.ReadOnly);
+                        bool hasRet = target.ReturnType.Primitive != PrimitiveKind.Void;
+                        uint? resVar = hasRet ? _fn.DeclareVar(CompilationContext.ToNcirScalarType(target.ReturnType)) : null;
+
+                        var bT0 = _fn.CreateBlock();
+                        var bChk1 = _fn.CreateBlock();
+                        var bT1 = _fn.CreateBlock();
+                        var bMiss = _fn.CreateBlock();
+                        var bDone = _fn.CreateBlock();
+
+                        _fn.BrIf(_fn.ICmp("eq", actualTid, _fn.Icon(NcirType.I32, cid0)), bT0, bChk1);
+
+                        _fn.SwitchToBlock(bT0);
+                        if (hasRet) _fn.DefVar(resVar!.Value, _fn.Call(biImpls[0].Impl.SymbolName, true, biArgs)!.Value);
+                        else _fn.Call(biImpls[0].Impl.SymbolName, false, biArgs);
+                        _fn.Jump(bDone);
+
+                        _fn.SwitchToBlock(bChk1);
+                        _fn.BrIf(_fn.ICmp("eq", actualTid, _fn.Icon(NcirType.I32, cid1)), bT1, bMiss);
+
+                        _fn.SwitchToBlock(bT1);
+                        if (hasRet) _fn.DefVar(resVar!.Value, _fn.Call(biImpls[1].Impl.SymbolName, true, biArgs)!.Value);
+                        else _fn.Call(biImpls[1].Impl.SymbolName, false, biArgs);
+                        _fn.Jump(bDone);
+
+                        _fn.SwitchToBlock(bMiss);
+                        _fn.Call("report_dispatch_miss", false);
+                        _fn.Trap(11);
+
+                        _fn.SwitchToBlock(bDone);
+                        if (!skipSafepoint) ReloadAndClearLiveStackRoots(stack);
+                        if (hasRet) stack.Add(new(_fn.UseVar(resVar!.Value), target.ReturnType));
+                        break;
+                    }
+                }
+
+                string calleeSym = isVirtual ? _ctx.GetVirtualDispatchStub(target) : target.SymbolName;
 
                 if (!skipSafepoint) FlushLiveStackRoots(stack);
                 uint[] callArgs = BuildCallArgs(target, thisVal, rawArgs, sretAddr);
@@ -2870,7 +2922,7 @@ public sealed partial class MethodLowerer
     {
         EmitNullCheck(arr, stack);
         uint idx32 = CoerceScalar(idx.Val, idx.Type, _u.Int32Type);
-        uint len = _fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset);
+        uint len = _fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset, NcirMemFlags.ReadOnly);
         var bOob = _fn.CreateBlock();
         var bOk = _fn.CreateBlock();
         _fn.BrIf(_fn.ICmp("uge", idx32, len), bOob, bOk);

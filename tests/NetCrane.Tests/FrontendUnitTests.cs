@@ -213,7 +213,7 @@ public class FrontendUnitTests
         uint sa = fn.StackAddr(slot);
         fn.Store32(p, sa);
         uint g = fn.GlobalAddr("ext_global");
-        uint gv = fn.Load(NcirType.Ptr, g);
+        uint gv = fn.Load(NcirType.Ptr, g, 0, NcirMemFlags.RodataTable);
         uint r = fn.Call("ext_helper", true, gv, p)!.Value;
         uint fa = fn.FuncAddr("test_entry");
         uint sum = fn.BinOp("i_add", r, fa);
@@ -235,7 +235,7 @@ public class FrontendUnitTests
             {
                 Assert.Equal(5, fs.Read(header, 0, 5));
             }
-            Assert.Equal(new byte[] { (byte)'N', (byte)'C', (byte)'I', (byte)'R', 1 }, header);
+            Assert.Equal(new byte[] { (byte)'N', (byte)'C', (byte)'I', (byte)'R', 2 }, header);
 
             string codegen = CodegenBinaryPath();
             var targets = new (string Triple, byte[] Magic)[]
@@ -419,5 +419,47 @@ public class FrontendUnitTests
         Assert.Contains(checkSum, ctx.NoGcMethods);
         Assert.DoesNotContain(makeTree, ctx.NoGcMethods);
         Assert.DoesNotContain(entry, ctx.NoGcMethods);
+    }
+
+    internal interface IPolyOp { int Eval(int x); }
+    internal sealed class AddOp : IPolyOp { public int Eval(int x) => x + 1; }
+    internal sealed class MulOp : IPolyOp { public int Eval(int x) => x * 2; }
+    internal sealed class SubOp : IPolyOp { public int Eval(int x) => x - 3; }
+    internal struct StructOp : IPolyOp { public int Bias; public int Eval(int x) => x + Bias; }
+
+    internal static int PolyEntry(int x)
+    {
+        IPolyOp[] ops = { new AddOp(), new MulOp(), new SubOp(), new StructOp { Bias = 7 } };
+        int sum = 0;
+        for (int i = 0; i < ops.Length; i++) sum += ops[i].Eval(x);
+        return sum;
+    }
+
+    [Fact]
+    public void VTableDispatch_PolymorphicInterfaceWithBoxedStruct_UsesIndexedVTableAndUnboxThunk()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(PolyEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        Assert.True(ctx.VTableSlotCount >= 1, "Expected >= 1 vtable slot for 4-impl polymorphic IPolyOp.Eval");
+        Assert.True(ctx.Module.DataObjects.ContainsKey(CompilationContext.VTableByTypeSymbol), "Expected nc_vtable_by_type data object");
+        Assert.Contains(ctx.Module.Functions, f => f.Name.StartsWith("nc_unbox_", StringComparison.Ordinal));
+        Assert.Contains(ctx.Module.Functions, f =>
+            f.Name.StartsWith("nc_vdisp_", StringComparison.Ordinal) &&
+            f.Blocks.Any(b => b.Insts.Any(ins => ins.Op == NcirOp.CallIndirect)));
+        Assert.Contains(ctx.Module.Functions, f =>
+            f.Name.StartsWith("nc_vdisp_", StringComparison.Ordinal) &&
+            f.Blocks.Any(b => b.Insts.Any(ins => ins.Op == NcirOp.Load && ins.Aux == (byte)NcirMemFlags.RodataTable)));
     }
 }

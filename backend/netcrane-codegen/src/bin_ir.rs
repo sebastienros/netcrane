@@ -153,9 +153,10 @@ pub fn parse_binary(bytes: &[u8]) -> Result<NcirModule, String> {
         return Err("invalid NCIR binary magic".into());
     }
     let version = c.read_u8()?;
-    if version != 1 {
+    if version != 1 && version != 2 {
         return Err(format!("unsupported NCIR binary version {version}"));
     }
+    let has_mem_flags = version >= 2;
     let pointer_size = c.read_u8()?;
     let opt_level = match c.read_u8()? {
         0 => "none".to_string(),
@@ -258,17 +259,17 @@ pub fn parse_binary(bytes: &[u8]) -> Result<NcirModule, String> {
                     5 => NcirInst::StackAddr { dst: c.read_u32()?, slot: c.read_u32()?, offset: c.read_i32()? },
                     6 => NcirInst::GlobalAddr { dst: c.read_u32()?, name: lookup_str(&strings, c.read_u32()?)? },
                     7 => NcirInst::FuncAddr { dst: c.read_u32()?, name: lookup_str(&strings, c.read_u32()?)? },
-                    8 => NcirInst::Load { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    9 => NcirInst::SLoad8 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    10 => NcirInst::ULoad8 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    11 => NcirInst::SLoad16 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    12 => NcirInst::ULoad16 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    13 => NcirInst::SLoad32 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    14 => NcirInst::ULoad32 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    15 => NcirInst::Store { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    16 => NcirInst::Store8 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    17 => NcirInst::Store16 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    18 => NcirInst::Store32 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()? },
+                    8 => NcirInst::Load { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    9 => NcirInst::SLoad8 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    10 => NcirInst::ULoad8 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    11 => NcirInst::SLoad16 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    12 => NcirInst::ULoad16 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    13 => NcirInst::SLoad32 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    14 => NcirInst::ULoad32 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    15 => NcirInst::Store { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    16 => NcirInst::Store8 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    17 => NcirInst::Store16 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    18 => NcirInst::Store32 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
                     19 => NcirInst::IAdd { dst: c.read_u32()?, a: c.read_u32()?, b: c.read_u32()? },
                     20 => NcirInst::ISub { dst: c.read_u32()?, a: c.read_u32()?, b: c.read_u32()? },
                     21 => NcirInst::IMul { dst: c.read_u32()?, a: c.read_u32()?, b: c.read_u32()? },

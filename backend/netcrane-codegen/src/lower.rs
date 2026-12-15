@@ -40,6 +40,21 @@ fn to_clif_type(ty: NcirType, ptr_ty: Type) -> Type {
     }
 }
 
+#[inline]
+fn decode_mem_flags(flags: u8) -> MemFlagsData {
+    let mut mf = MemFlagsData::new();
+    if (flags & 1) != 0 {
+        mf.set_readonly(true);
+    }
+    if (flags & 2) != 0 {
+        mf.set_notrap();
+    }
+    if (flags & 4) != 0 {
+        mf.set_can_move(true);
+    }
+    mf
+}
+
 fn parse_int_cc(cc: &str) -> Result<IntCC, String> {
     match cc {
         "eq" => Ok(IntCC::Equal),
@@ -540,106 +555,117 @@ fn lower_function(
                     vals.insert(*dst, v);
                 }
 
-                // Memory ops
-                NcirInst::Load { dst, ty, addr, offset } => {
+                // Memory ops (flags: bit 0 = readonly, bit 1 = notrap, bit 2 = can_move)
+                NcirInst::Load { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
-                    let v = builder.ins().load(to_clif_type(*ty, ptr_ty), mem_flags, a, *offset);
+                    let mf = decode_mem_flags(*flags);
+                    let v = builder.ins().load(to_clif_type(*ty, ptr_ty), mf, a, *offset);
                     vals.insert(*dst, v);
                 }
-                NcirInst::SLoad8 { dst, ty, addr, offset } => {
+                NcirInst::SLoad8 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let t = to_clif_type(*ty, ptr_ty);
                     let v = if t == types::I8 {
-                        builder.ins().load(types::I8, mem_flags, a, *offset)
+                        builder.ins().load(types::I8, mf, a, *offset)
                     } else {
-                        builder.ins().sload8(t, mem_flags, a, *offset)
+                        builder.ins().sload8(t, mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::ULoad8 { dst, ty, addr, offset } => {
+                NcirInst::ULoad8 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let t = to_clif_type(*ty, ptr_ty);
                     let v = if t == types::I8 {
-                        builder.ins().load(types::I8, mem_flags, a, *offset)
+                        builder.ins().load(types::I8, mf, a, *offset)
                     } else {
-                        builder.ins().uload8(t, mem_flags, a, *offset)
+                        builder.ins().uload8(t, mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::SLoad16 { dst, ty, addr, offset } => {
+                NcirInst::SLoad16 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let t = to_clif_type(*ty, ptr_ty);
                     let v = if t == types::I16 {
-                        builder.ins().load(types::I16, mem_flags, a, *offset)
+                        builder.ins().load(types::I16, mf, a, *offset)
                     } else {
-                        builder.ins().sload16(t, mem_flags, a, *offset)
+                        builder.ins().sload16(t, mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::ULoad16 { dst, ty, addr, offset } => {
+                NcirInst::ULoad16 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let t = to_clif_type(*ty, ptr_ty);
                     let v = if t == types::I16 {
-                        builder.ins().load(types::I16, mem_flags, a, *offset)
+                        builder.ins().load(types::I16, mf, a, *offset)
                     } else {
-                        builder.ins().uload16(t, mem_flags, a, *offset)
+                        builder.ins().uload16(t, mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::SLoad32 { dst, ty, addr, offset } => {
+                NcirInst::SLoad32 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let target_ty = to_clif_type(*ty, ptr_ty);
                     let v = if target_ty == types::I32 {
-                        builder.ins().load(types::I32, mem_flags, a, *offset)
+                        builder.ins().load(types::I32, mf, a, *offset)
                     } else {
-                        builder.ins().sload32(mem_flags, a, *offset)
+                        builder.ins().sload32(mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::ULoad32 { dst, ty, addr, offset } => {
+                NcirInst::ULoad32 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let target_ty = to_clif_type(*ty, ptr_ty);
                     let v = if target_ty == types::I32 {
-                        builder.ins().load(types::I32, mem_flags, a, *offset)
+                        builder.ins().load(types::I32, mf, a, *offset)
                     } else {
-                        builder.ins().uload32(mem_flags, a, *offset)
+                        builder.ins().uload32(mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::Store { val, addr, offset } => {
+                NcirInst::Store { val, addr, offset, flags } => {
                     let v = get_val(&vals, *val, &f.name)?;
                     let a = get_val(&vals, *addr, &f.name)?;
-                    builder.ins().store(mem_flags, v, a, *offset);
+                    let mf = decode_mem_flags(*flags);
+                    builder.ins().store(mf, v, a, *offset);
                 }
-                NcirInst::Store8 { val, addr, offset } => {
+                NcirInst::Store8 { val, addr, offset, flags } => {
                     let v = get_val(&vals, *val, &f.name)?;
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     if builder.func.dfg.value_type(v) == types::I8 {
-                        builder.ins().store(mem_flags, v, a, *offset);
+                        builder.ins().store(mf, v, a, *offset);
                     } else {
-                        builder.ins().istore8(mem_flags, v, a, *offset);
+                        builder.ins().istore8(mf, v, a, *offset);
                     }
                 }
-                NcirInst::Store16 { val, addr, offset } => {
+                NcirInst::Store16 { val, addr, offset, flags } => {
                     let v = get_val(&vals, *val, &f.name)?;
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     if builder.func.dfg.value_type(v) == types::I16 {
-                        builder.ins().store(mem_flags, v, a, *offset);
+                        builder.ins().store(mf, v, a, *offset);
                     } else {
-                        builder.ins().istore16(mem_flags, v, a, *offset);
+                        builder.ins().istore16(mf, v, a, *offset);
                     }
                 }
-                NcirInst::Store32 { val, addr, offset } => {
+                NcirInst::Store32 { val, addr, offset, flags } => {
                     let v = get_val(&vals, *val, &f.name)?;
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let vt = builder.func.dfg.value_type(v);
                     if vt == types::I32 {
-                        builder.ins().store(mem_flags, v, a, *offset);
+                        builder.ins().store(mf, v, a, *offset);
                     } else if vt == types::I64 {
-                        builder.ins().istore32(mem_flags, v, a, *offset);
+                        builder.ins().istore32(mf, v, a, *offset);
                     } else {
                         let w = builder.ins().uextend(types::I32, v);
-                        builder.ins().store(mem_flags, w, a, *offset);
+                        builder.ins().store(mf, w, a, *offset);
                     }
                 }
 
@@ -1231,6 +1257,7 @@ mod tests {
                             ty: NcirType::Ptr,
                             addr: 1,
                             offset: 0,
+                            flags: 7,
                         },
                         NcirInst::Call {
                             dst: Some(3),
@@ -1272,7 +1299,11 @@ mod tests {
                 "Unexpected object magic for {triple}: got {:02x?}",
                 &out.object_bytes[..out.object_bytes.len().min(8)]
             );
-            assert!(out.clif_text.as_deref().unwrap_or("").contains("test_entry"));
+            let clif = out.clif_text.as_deref().unwrap_or("");
+            assert!(clif.contains("test_entry"));
+            assert!(clif.contains("readonly"), "missing readonly MemFlags in CLIF for {triple}");
+            assert!(clif.contains("notrap"), "missing notrap MemFlags in CLIF for {triple}");
+            assert!(clif.contains("can_move"), "missing can_move MemFlags in CLIF for {triple}");
         }
     }
 }
