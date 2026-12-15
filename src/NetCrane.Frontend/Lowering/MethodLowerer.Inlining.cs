@@ -246,6 +246,8 @@ public sealed partial class MethodLowerer
     private bool CanInlineAtCurrentDepth(MethodDesc callee)
     {
         if (_inlineDepth >= MaxInlineDepth || _inlineStack.Contains(callee)) return false;
+        if (_ctx.CanonicalGenerics.TryGetGroup(callee, out var cg) && (_canonGroup is not null || cg.NeedsDictionary))
+            return false;
         int req = GetInlineRequiredDepth(_ctx, callee, _inlineStack);
         return req >= 0 && (_inlineDepth + 1 + req) <= MaxInlineDepth;
     }
@@ -572,7 +574,7 @@ public sealed partial class MethodLowerer
         var addrTakenArgs = new HashSet<int>();
         var addrTakenLocals = new HashSet<int>();
         var usedLocals = new HashSet<int>();
-        bool hasSafepoints = !forceSafepointFree && _ehRegions.Length > 0;
+        bool hasSafepoints = !forceSafepointFree && (_ehRegions.Length > 0 || _ctx.World.IsMultithreaded);
 
         foreach (int leader in _blockLeaders)
         {
@@ -633,11 +635,15 @@ public sealed partial class MethodLowerer
                     {
                         if (!forceSafepointFree && !hasSafepoints)
                         {
-                            var ctor = _u.ResolveMethodEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-                            bool inlineVtCtor = ctor.DeclaringType.IsValueType &&
-                                (InlineIntrinsics.CanInlineDirect(_ctx, ctor) || CanInlineAtCurrentDepth(ctor) ||
-                                 (_ehRegions.Length == 0 && _ctx.NoGcMethods.Contains(ctor)));
-                            if (!inlineVtCtor) hasSafepoints = true;
+                            bool stackAllocObj = _escapeInfo is not null && _escapeInfo.StackAllocOffsets.Contains(ins.Offset);
+                            if (!stackAllocObj)
+                            {
+                                var ctor = _u.ResolveMethodEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
+                                bool inlineVtCtor = ctor.DeclaringType.IsValueType &&
+                                    (InlineIntrinsics.CanInlineDirect(_ctx, ctor) || CanInlineAtCurrentDepth(ctor) ||
+                                     (_ehRegions.Length == 0 && _ctx.NoGcMethods.Contains(ctor)));
+                                if (!inlineVtCtor) hasSafepoints = true;
+                            }
                         }
                         constrainedType = null;
                         break;
@@ -692,7 +698,8 @@ public sealed partial class MethodLowerer
         {
             if (usedLocals.Contains(i))
             {
-                _localStorage[i] = AllocateStorage(_localTypes[i], isArg: false, argParamVar: 0, addrTaken: addrTakenLocals.Contains(i));
+                bool stackOnly = _escapeInfo is not null && _escapeInfo.StackOnlyLocals.Contains(i);
+                _localStorage[i] = AllocateStorage(_localTypes[i], isArg: false, argParamVar: 0, addrTaken: addrTakenLocals.Contains(i), forceNoRoot: stackOnly);
             }
         }
 
@@ -702,7 +709,9 @@ public sealed partial class MethodLowerer
     private bool IsCallSafepoint(IlInstruction ins, TypeDesc? constrainedType)
     {
         var target = _u.ResolveMethodEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-        if (constrainedType is null && CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _ctx.Layout, _ctx.Gc, target, out _))
+        if (constrainedType is null &&
+            (CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _ctx.Layout, _ctx.Gc, target, out _) ||
+             CompileTimeConstants.TryEvalConstantStringCall(_u, _ctx.Layout, _ctx.Gc, target, out _)))
             return false;
 
         bool isVirtual = ins.OpCode == IlOpCode.Callvirt && target.IsVirtual;
@@ -927,7 +936,9 @@ public sealed partial class MethodLowerer
                                 constrainedType = null;
                                 break;
                             }
-                            if (constrainedType is null && CompileTimeConstants.TryEvalZeroArgConstantCall(u, ctx.Layout, ctx.Gc, target, out _))
+                            if (constrainedType is null &&
+                                (CompileTimeConstants.TryEvalZeroArgConstantCall(u, ctx.Layout, ctx.Gc, target, out _) ||
+                                 CompileTimeConstants.TryEvalConstantStringCall(u, ctx.Layout, ctx.Gc, target, out _)))
                             {
                                 break;
                             }
@@ -954,7 +965,8 @@ public sealed partial class MethodLowerer
                             }
                             if (isVirtual)
                             {
-                                if (ctx.World.DispatchMap.TryGetValue(target, out var impls) && impls.Count == 1 && !impls[0].ConcreteType.IsValueType)
+                                if (ctx.World.DispatchMap.TryGetValue(target, out var impls) && impls.Count >= 1 &&
+                                    impls.All(x => !x.ConcreteType.IsValueType && x.Impl.Equals(impls[0].Impl)))
                                 {
                                     target = impls[0].Impl;
                                 }

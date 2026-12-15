@@ -14,7 +14,32 @@ public enum NcirType : byte
     I64 = 3,
     F32 = 4,
     F64 = 5,
-    Ptr = 6
+    Ptr = 6,
+    V128 = 7
+}
+
+public enum NcirV128Lane : byte
+{
+    I8x16 = 0,
+    I16x8 = 1,
+    I32x4 = 2,
+    I64x2 = 3,
+    F32x4 = 4,
+    F64x2 = 5
+}
+
+[Flags]
+public enum NcirMemFlags : byte
+{
+    None = 0,
+    /// <summary>Memory location is immutable; enables Cranelift GVN/CSE across intervening stores.</summary>
+    ReadOnly = 1,
+    /// <summary>Address is guaranteed valid and will not trap (stack slots, globals, rodata tables).</summary>
+    NoTrap = 2,
+    /// <summary>Memory op may be moved across control flow/traps (use only on unconditionally valid rodata/globals).</summary>
+    CanMove = 4,
+    /// <summary>Shortcut for unconditionally valid read-only static tables (vtables, delegate tables).</summary>
+    RodataTable = ReadOnly | NoTrap | CanMove
 }
 
 public static class NcirTypeExtensions
@@ -28,6 +53,7 @@ public static class NcirTypeExtensions
         NcirType.F32 => "f32",
         NcirType.F64 => "f64",
         NcirType.Ptr => "ptr",
+        NcirType.V128 => "v128",
         _ => throw new ArgumentOutOfRangeException(nameof(ty))
     };
 }
@@ -115,7 +141,46 @@ public enum NcirOp : byte
     BrIf = 78,
     BrTable = 79,
     Return = 80,
-    Trap = 81
+    Trap = 81,
+    AtomicRmw = 82,
+    AtomicCas = 83,
+    Fence = 84,
+    AtomicLoad = 85,
+    AtomicStore = 86,
+    VLoad = 87,
+    VStore = 88,
+    VSplat = 89,
+    VAdd = 90,
+    VSub = 91,
+    VMul = 92,
+    VDiv = 93,
+    VNeg = 94,
+    VAbs = 95,
+    VSqrt = 96,
+    VBand = 97,
+    VBor = 98,
+    VBxor = 99,
+    VBnot = 100,
+    VMin = 101,
+    VMax = 102,
+    VCmp = 103,
+    VBitselect = 104,
+    VExtractLane = 105,
+    VInsertLane = 106,
+    VBitmask = 107,
+    VAllTrue = 108,
+    VAnyTrue = 109,
+    VBitcast = 110
+}
+
+public enum NcirAtomicOp : byte
+{
+    Add = 0,
+    Sub = 1,
+    Xchg = 2,
+    And = 3,
+    Or = 4,
+    Xor = 5
 }
 
 public struct NcirInst
@@ -263,29 +328,29 @@ public sealed class NcirFunction
         return d;
     }
 
-    public uint Load(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.Load, ty, addr, offset);
-    public uint SLoad8(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.SLoad8, ty, addr, offset);
-    public uint ULoad8(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.ULoad8, ty, addr, offset);
-    public uint SLoad16(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.SLoad16, ty, addr, offset);
-    public uint ULoad16(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.ULoad16, ty, addr, offset);
-    public uint SLoad32(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.SLoad32, ty, addr, offset);
-    public uint ULoad32(NcirType ty, uint addr, int offset = 0) => EmitLoad(NcirOp.ULoad32, ty, addr, offset);
+    public uint Load(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.Load, ty, addr, offset, flags);
+    public uint SLoad8(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.SLoad8, ty, addr, offset, flags);
+    public uint ULoad8(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.ULoad8, ty, addr, offset, flags);
+    public uint SLoad16(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.SLoad16, ty, addr, offset, flags);
+    public uint ULoad16(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.ULoad16, ty, addr, offset, flags);
+    public uint SLoad32(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.SLoad32, ty, addr, offset, flags);
+    public uint ULoad32(NcirType ty, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitLoad(NcirOp.ULoad32, ty, addr, offset, flags);
 
-    private uint EmitLoad(NcirOp op, NcirType ty, uint addr, int offset)
+    private uint EmitLoad(NcirOp op, NcirType ty, uint addr, int offset, NcirMemFlags flags)
     {
         uint d = NextVal();
-        Emit(new NcirInst { Op = op, Type = ty, A = d, B = addr, C = unchecked((uint)offset) });
+        Emit(new NcirInst { Op = op, Type = ty, Aux = (byte)flags, A = d, B = addr, C = unchecked((uint)offset) });
         return d;
     }
 
-    public void Store(uint val, uint addr, int offset = 0) => EmitStore(NcirOp.Store, val, addr, offset);
-    public void Store8(uint val, uint addr, int offset = 0) => EmitStore(NcirOp.Store8, val, addr, offset);
-    public void Store16(uint val, uint addr, int offset = 0) => EmitStore(NcirOp.Store16, val, addr, offset);
-    public void Store32(uint val, uint addr, int offset = 0) => EmitStore(NcirOp.Store32, val, addr, offset);
+    public void Store(uint val, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitStore(NcirOp.Store, val, addr, offset, flags);
+    public void Store8(uint val, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitStore(NcirOp.Store8, val, addr, offset, flags);
+    public void Store16(uint val, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitStore(NcirOp.Store16, val, addr, offset, flags);
+    public void Store32(uint val, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None) => EmitStore(NcirOp.Store32, val, addr, offset, flags);
 
-    private void EmitStore(NcirOp op, uint val, uint addr, int offset)
+    private void EmitStore(NcirOp op, uint val, uint addr, int offset, NcirMemFlags flags)
     {
-        Emit(new NcirInst { Op = op, A = val, B = addr, C = unchecked((uint)offset) });
+        Emit(new NcirInst { Op = op, Aux = (byte)flags, A = val, B = addr, C = unchecked((uint)offset) });
     }
 
     public uint BinOp(string op, uint a, uint b)
@@ -473,6 +538,205 @@ public sealed class NcirFunction
         Emit(new NcirInst { Op = NcirOp.MemSet, A = dstAddr, B = valByte, C = len });
     }
 
+    public uint AtomicRmw(NcirAtomicOp op, NcirType ty, uint addr, uint val)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.AtomicRmw, Type = ty, Aux = (byte)op, A = d, B = addr, C = val });
+        return d;
+    }
+
+    public uint AtomicCas(NcirType ty, uint addr, uint expected, uint replacement)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.AtomicCas, Type = ty, A = d, B = addr, C = expected, D = replacement });
+        return d;
+    }
+
+    public void Fence()
+    {
+        Emit(new NcirInst { Op = NcirOp.Fence });
+    }
+
+    public uint AtomicLoad(NcirType ty, uint addr)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.AtomicLoad, Type = ty, A = d, B = addr });
+        return d;
+    }
+
+    public void AtomicStore(NcirType ty, uint val, uint addr)
+    {
+        Emit(new NcirInst { Op = NcirOp.AtomicStore, Type = ty, A = val, B = addr });
+    }
+
+    // --- 128-bit SIMD Builders ---
+
+    public uint VLoad(NcirV128Lane lane, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VLoad, Type = (NcirType)(byte)lane, Aux = (byte)flags, A = d, B = addr, C = unchecked((uint)offset) });
+        return d;
+    }
+
+    public void VStore(uint val, uint addr, int offset = 0, NcirMemFlags flags = NcirMemFlags.None)
+    {
+        Emit(new NcirInst { Op = NcirOp.VStore, Aux = (byte)flags, A = val, B = addr, C = unchecked((uint)offset) });
+    }
+
+    public uint VSplat(NcirV128Lane lane, uint src)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VSplat, Aux = (byte)lane, A = d, B = src });
+        return d;
+    }
+
+    public uint VAdd(NcirV128Lane lane, uint a, uint b)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VAdd, Aux = (byte)lane, A = d, B = a, C = b });
+        return d;
+    }
+
+    public uint VSub(NcirV128Lane lane, uint a, uint b)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VSub, Aux = (byte)lane, A = d, B = a, C = b });
+        return d;
+    }
+
+    public uint VMul(NcirV128Lane lane, uint a, uint b)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VMul, Aux = (byte)lane, A = d, B = a, C = b });
+        return d;
+    }
+
+    public uint VDiv(NcirV128Lane lane, uint a, uint b)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VDiv, Aux = (byte)lane, A = d, B = a, C = b });
+        return d;
+    }
+
+    public uint VNeg(NcirV128Lane lane, uint a)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VNeg, Aux = (byte)lane, A = d, B = a });
+        return d;
+    }
+
+    public uint VAbs(NcirV128Lane lane, uint a)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VAbs, Aux = (byte)lane, A = d, B = a });
+        return d;
+    }
+
+    public uint VSqrt(NcirV128Lane lane, uint a)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VSqrt, Aux = (byte)lane, A = d, B = a });
+        return d;
+    }
+
+    public uint VBand(uint a, uint b)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VBand, A = d, B = a, C = b });
+        return d;
+    }
+
+    public uint VBor(uint a, uint b)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VBor, A = d, B = a, C = b });
+        return d;
+    }
+
+    public uint VBxor(uint a, uint b)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VBxor, A = d, B = a, C = b });
+        return d;
+    }
+
+    public uint VBnot(uint a)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VBnot, A = d, B = a });
+        return d;
+    }
+
+    public uint VMin(NcirV128Lane lane, bool signed, uint a, uint b)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VMin, Type = (NcirType)(byte)lane, Aux = signed ? (byte)1 : (byte)0, A = d, B = a, C = b });
+        return d;
+    }
+
+    public uint VMax(NcirV128Lane lane, bool signed, uint a, uint b)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VMax, Type = (NcirType)(byte)lane, Aux = signed ? (byte)1 : (byte)0, A = d, B = a, C = b });
+        return d;
+    }
+
+    public uint VCmp(NcirV128Lane lane, byte cc, uint a, uint b)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VCmp, Type = (NcirType)(byte)lane, Aux = cc, A = d, B = a, C = b });
+        return d;
+    }
+
+    public uint VBitselect(uint cond, uint a, uint b)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VBitselect, A = d, B = cond, C = a, D = b });
+        return d;
+    }
+
+    public uint VExtractLane(NcirV128Lane lane, uint vec, byte idx)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VExtractLane, Type = (NcirType)(byte)lane, Aux = idx, A = d, B = vec });
+        return d;
+    }
+
+    public uint VInsertLane(NcirV128Lane lane, uint vec, uint val, byte idx)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VInsertLane, Type = (NcirType)(byte)lane, Aux = idx, A = d, B = vec, C = val });
+        return d;
+    }
+
+    public uint VBitmask(NcirV128Lane lane, uint vec)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VBitmask, Aux = (byte)lane, A = d, B = vec });
+        return d;
+    }
+
+    public uint VAllTrue(NcirV128Lane lane, uint vec)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VAllTrue, Aux = (byte)lane, A = d, B = vec });
+        return d;
+    }
+
+    public uint VAnyTrue(uint vec)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VAnyTrue, A = d, B = vec });
+        return d;
+    }
+
+    public uint VBitcast(NcirV128Lane lane, uint src)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.VBitcast, Aux = (byte)lane, A = d, B = src });
+        return d;
+    }
+
     public void Jump(NcirBlock target)
     {
         Emit(new NcirInst { Op = NcirOp.Jump, A = (uint)target.Id }, terminates: true);
@@ -575,12 +839,12 @@ public sealed class NcirModule
 
         using var bw = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
 
-        // Header: magic "NCIR", version 1, pointer_size, opt_level
+        // Header: magic "NCIR", version 2, pointer_size, opt_level
         bw.Write((byte)'N');
         bw.Write((byte)'C');
         bw.Write((byte)'I');
         bw.Write((byte)'R');
-        bw.Write((byte)1);
+        bw.Write((byte)2);
         bw.Write(PointerSize);
         byte optCode = OptLevel switch
         {
@@ -687,12 +951,12 @@ public sealed class NcirModule
                         case NcirOp.ULoad16:
                         case NcirOp.SLoad32:
                         case NcirOp.ULoad32:
-                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); break;
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); bw.Write(ins.Aux); break;
                         case NcirOp.Store:
                         case NcirOp.Store8:
                         case NcirOp.Store16:
                         case NcirOp.Store32:
-                            bw.Write(ins.A); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); break;
+                            bw.Write(ins.A); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); bw.Write(ins.Aux); break;
                         case NcirOp.IAdd: case NcirOp.ISub: case NcirOp.IMul:
                         case NcirOp.SDiv: case NcirOp.UDiv: case NcirOp.SRem: case NcirOp.URem:
                         case NcirOp.Band: case NcirOp.Bor: case NcirOp.Bxor:
@@ -751,6 +1015,37 @@ public sealed class NcirModule
                             break;
                         case NcirOp.Trap:
                             bw.Write(ins.Aux); break;
+                        case NcirOp.AtomicRmw:
+                            bw.Write(ins.A); bw.Write(ins.Aux); bw.Write((byte)ins.Type); bw.Write(ins.B); bw.Write(ins.C); break;
+                        case NcirOp.AtomicCas:
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); bw.Write(ins.C); bw.Write(ins.D); break;
+                        case NcirOp.Fence:
+                            break;
+                        case NcirOp.AtomicLoad:
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); break;
+                        case NcirOp.AtomicStore:
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); break;
+                        case NcirOp.VLoad:
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); bw.Write(ins.Aux); break;
+                        case NcirOp.VStore:
+                            bw.Write(ins.A); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); bw.Write(ins.Aux); break;
+                        case NcirOp.VSplat: case NcirOp.VNeg: case NcirOp.VAbs: case NcirOp.VSqrt:
+                        case NcirOp.VBitmask: case NcirOp.VAllTrue: case NcirOp.VBitcast:
+                            bw.Write(ins.A); bw.Write(ins.Aux); bw.Write(ins.B); break;
+                        case NcirOp.VAdd: case NcirOp.VSub: case NcirOp.VMul: case NcirOp.VDiv:
+                            bw.Write(ins.A); bw.Write(ins.Aux); bw.Write(ins.B); bw.Write(ins.C); break;
+                        case NcirOp.VBand: case NcirOp.VBor: case NcirOp.VBxor:
+                            bw.Write(ins.A); bw.Write(ins.B); bw.Write(ins.C); break;
+                        case NcirOp.VBnot: case NcirOp.VAnyTrue:
+                            bw.Write(ins.A); bw.Write(ins.B); break;
+                        case NcirOp.VMin: case NcirOp.VMax: case NcirOp.VCmp:
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.Aux); bw.Write(ins.B); bw.Write(ins.C); break;
+                        case NcirOp.VBitselect:
+                            bw.Write(ins.A); bw.Write(ins.B); bw.Write(ins.C); bw.Write(ins.D); break;
+                        case NcirOp.VExtractLane:
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); bw.Write(ins.Aux); break;
+                        case NcirOp.VInsertLane:
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); bw.Write(ins.C); bw.Write(ins.Aux); break;
                     }
                 }
             }
@@ -792,6 +1087,16 @@ public sealed class NcirModule
         NcirOp.MemCopy => "mem_copy", NcirOp.MemSet => "mem_set",
         NcirOp.Jump => "jump", NcirOp.BrIf => "br_if", NcirOp.BrTable => "br_table",
         NcirOp.Return => "return", NcirOp.Trap => "trap",
+        NcirOp.AtomicRmw => "atomic_rmw", NcirOp.AtomicCas => "atomic_cas",
+        NcirOp.Fence => "fence", NcirOp.AtomicLoad => "atomic_load", NcirOp.AtomicStore => "atomic_store",
+        NcirOp.VLoad => "v_load", NcirOp.VStore => "v_store", NcirOp.VSplat => "v_splat",
+        NcirOp.VAdd => "v_add", NcirOp.VSub => "v_sub", NcirOp.VMul => "v_mul", NcirOp.VDiv => "v_div",
+        NcirOp.VNeg => "v_neg", NcirOp.VAbs => "v_abs", NcirOp.VSqrt => "v_sqrt",
+        NcirOp.VBand => "v_band", NcirOp.VBor => "v_bor", NcirOp.VBxor => "v_bxor", NcirOp.VBnot => "v_bnot",
+        NcirOp.VMin => "v_min", NcirOp.VMax => "v_max", NcirOp.VCmp => "v_cmp",
+        NcirOp.VBitselect => "v_bitselect", NcirOp.VExtractLane => "v_extract_lane",
+        NcirOp.VInsertLane => "v_insert_lane", NcirOp.VBitmask => "v_bitmask",
+        NcirOp.VAllTrue => "v_all_true", NcirOp.VAnyTrue => "v_any_true", NcirOp.VBitcast => "v_bitcast",
         _ => throw new ArgumentOutOfRangeException(nameof(op))
     };
 
@@ -822,10 +1127,12 @@ public sealed class NcirModule
             case NcirOp.SLoad16: case NcirOp.ULoad16: case NcirOp.SLoad32: case NcirOp.ULoad32:
                 w.WriteNumber("dst", ins.A); w.WriteString("ty", ins.Type.ToWireName()); w.WriteNumber("addr", ins.B);
                 if (ins.C != 0) w.WriteNumber("offset", unchecked((int)ins.C));
+                if (ins.Aux != 0) w.WriteNumber("flags", ins.Aux);
                 break;
             case NcirOp.Store: case NcirOp.Store8: case NcirOp.Store16: case NcirOp.Store32:
                 w.WriteNumber("val", ins.A); w.WriteNumber("addr", ins.B);
                 if (ins.C != 0) w.WriteNumber("offset", unchecked((int)ins.C));
+                if (ins.Aux != 0) w.WriteNumber("flags", ins.Aux);
                 break;
             case NcirOp.IAdd: case NcirOp.ISub: case NcirOp.IMul:
             case NcirOp.SDiv: case NcirOp.UDiv: case NcirOp.SRem: case NcirOp.URem:
@@ -903,6 +1210,54 @@ public sealed class NcirModule
                 break;
             case NcirOp.Trap:
                 w.WriteNumber("code", ins.Aux); break;
+            case NcirOp.AtomicRmw:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("atomic_op", ins.Aux); w.WriteString("ty", ins.Type.ToWireName());
+                w.WriteNumber("addr", ins.B); w.WriteNumber("val", ins.C); break;
+            case NcirOp.AtomicCas:
+                w.WriteNumber("dst", ins.A); w.WriteString("ty", ins.Type.ToWireName());
+                w.WriteNumber("addr", ins.B); w.WriteNumber("expected", ins.C); w.WriteNumber("replacement", ins.D); break;
+            case NcirOp.Fence:
+                break;
+            case NcirOp.AtomicLoad:
+                w.WriteNumber("dst", ins.A); w.WriteString("ty", ins.Type.ToWireName()); w.WriteNumber("addr", ins.B); break;
+            case NcirOp.AtomicStore:
+                w.WriteNumber("val", ins.A); w.WriteString("ty", ins.Type.ToWireName()); w.WriteNumber("addr", ins.B); break;
+            case NcirOp.VLoad:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("lane", (byte)ins.Type); w.WriteNumber("addr", ins.B);
+                if (ins.C != 0) w.WriteNumber("offset", unchecked((int)ins.C));
+                if (ins.Aux != 0) w.WriteNumber("flags", ins.Aux);
+                break;
+            case NcirOp.VStore:
+                w.WriteNumber("val", ins.A); w.WriteNumber("addr", ins.B);
+                if (ins.C != 0) w.WriteNumber("offset", unchecked((int)ins.C));
+                if (ins.Aux != 0) w.WriteNumber("flags", ins.Aux);
+                break;
+            case NcirOp.VSplat: case NcirOp.VBitcast:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("lane", ins.Aux); w.WriteNumber("src", ins.B); break;
+            case NcirOp.VNeg: case NcirOp.VAbs: case NcirOp.VSqrt:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("lane", ins.Aux); w.WriteNumber("a", ins.B); break;
+            case NcirOp.VAdd: case NcirOp.VSub: case NcirOp.VMul: case NcirOp.VDiv:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("lane", ins.Aux); w.WriteNumber("a", ins.B); w.WriteNumber("b", ins.C); break;
+            case NcirOp.VBand: case NcirOp.VBor: case NcirOp.VBxor:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("a", ins.B); w.WriteNumber("b", ins.C); break;
+            case NcirOp.VBnot:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("a", ins.B); break;
+            case NcirOp.VMin: case NcirOp.VMax:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("lane", (byte)ins.Type); w.WriteNumber("signed", ins.Aux);
+                w.WriteNumber("a", ins.B); w.WriteNumber("b", ins.C); break;
+            case NcirOp.VCmp:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("lane", (byte)ins.Type); w.WriteNumber("cc", ins.Aux);
+                w.WriteNumber("a", ins.B); w.WriteNumber("b", ins.C); break;
+            case NcirOp.VBitselect:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("cond", ins.B); w.WriteNumber("a", ins.C); w.WriteNumber("b", ins.D); break;
+            case NcirOp.VExtractLane:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("lane", (byte)ins.Type); w.WriteNumber("vec", ins.B); w.WriteNumber("idx", ins.Aux); break;
+            case NcirOp.VInsertLane:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("lane", (byte)ins.Type); w.WriteNumber("vec", ins.B); w.WriteNumber("val", ins.C); w.WriteNumber("idx", ins.Aux); break;
+            case NcirOp.VBitmask: case NcirOp.VAllTrue:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("lane", ins.Aux); w.WriteNumber("vec", ins.B); break;
+            case NcirOp.VAnyTrue:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("vec", ins.B); break;
         }
         w.WriteEndObject();
     }

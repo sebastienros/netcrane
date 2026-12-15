@@ -8,8 +8,8 @@ use base64::Engine as _;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    self, types, AbiParam, Block, BlockCall, InstBuilder, JumpTableData, MemFlagsData, Signature,
-    StackSlot, StackSlotData, StackSlotKind, TrapCode, Type, Value,
+    self, types, AbiParam, AtomicRmwOp, Block, BlockCall, InstBuilder, JumpTableData, MemFlagsData,
+    Signature, StackSlot, StackSlotData, StackSlotKind, TrapCode, Type, Value,
 };
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_codegen::settings::{self, Configurable};
@@ -37,7 +37,46 @@ fn to_clif_type(ty: NcirType, ptr_ty: Type) -> Type {
         NcirType::F32 => types::F32,
         NcirType::F64 => types::F64,
         NcirType::Ptr => ptr_ty,
+        NcirType::V128 => types::I8X16,
     }
+}
+
+fn lane_to_clif_vec(lane: u8) -> Result<Type, String> {
+    match lane {
+        0 => Ok(types::I8X16),
+        1 => Ok(types::I16X8),
+        2 => Ok(types::I32X4),
+        3 => Ok(types::I64X2),
+        4 => Ok(types::F32X4),
+        5 => Ok(types::F64X2),
+        other => Err(format!("invalid v128 lane type {other}")),
+    }
+}
+
+fn ensure_vec_type(builder: &mut FunctionBuilder<'_>, val: Value, target: Type) -> Value {
+    let cur = builder.func.dfg.value_type(val);
+    if cur == target {
+        val
+    } else {
+        builder
+            .ins()
+            .bitcast(target, MemFlagsData::new().with_endianness(ir::Endianness::Little), val)
+    }
+}
+
+#[inline]
+fn decode_mem_flags(flags: u8) -> MemFlagsData {
+    let mut mf = MemFlagsData::new();
+    if (flags & 1) != 0 {
+        mf.set_readonly(true);
+    }
+    if (flags & 2) != 0 {
+        mf.set_notrap();
+    }
+    if (flags & 4) != 0 {
+        mf.set_can_move(true);
+    }
+    mf
 }
 
 fn parse_int_cc(cc: &str) -> Result<IntCC, String> {
@@ -540,106 +579,117 @@ fn lower_function(
                     vals.insert(*dst, v);
                 }
 
-                // Memory ops
-                NcirInst::Load { dst, ty, addr, offset } => {
+                // Memory ops (flags: bit 0 = readonly, bit 1 = notrap, bit 2 = can_move)
+                NcirInst::Load { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
-                    let v = builder.ins().load(to_clif_type(*ty, ptr_ty), mem_flags, a, *offset);
+                    let mf = decode_mem_flags(*flags);
+                    let v = builder.ins().load(to_clif_type(*ty, ptr_ty), mf, a, *offset);
                     vals.insert(*dst, v);
                 }
-                NcirInst::SLoad8 { dst, ty, addr, offset } => {
+                NcirInst::SLoad8 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let t = to_clif_type(*ty, ptr_ty);
                     let v = if t == types::I8 {
-                        builder.ins().load(types::I8, mem_flags, a, *offset)
+                        builder.ins().load(types::I8, mf, a, *offset)
                     } else {
-                        builder.ins().sload8(t, mem_flags, a, *offset)
+                        builder.ins().sload8(t, mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::ULoad8 { dst, ty, addr, offset } => {
+                NcirInst::ULoad8 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let t = to_clif_type(*ty, ptr_ty);
                     let v = if t == types::I8 {
-                        builder.ins().load(types::I8, mem_flags, a, *offset)
+                        builder.ins().load(types::I8, mf, a, *offset)
                     } else {
-                        builder.ins().uload8(t, mem_flags, a, *offset)
+                        builder.ins().uload8(t, mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::SLoad16 { dst, ty, addr, offset } => {
+                NcirInst::SLoad16 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let t = to_clif_type(*ty, ptr_ty);
                     let v = if t == types::I16 {
-                        builder.ins().load(types::I16, mem_flags, a, *offset)
+                        builder.ins().load(types::I16, mf, a, *offset)
                     } else {
-                        builder.ins().sload16(t, mem_flags, a, *offset)
+                        builder.ins().sload16(t, mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::ULoad16 { dst, ty, addr, offset } => {
+                NcirInst::ULoad16 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let t = to_clif_type(*ty, ptr_ty);
                     let v = if t == types::I16 {
-                        builder.ins().load(types::I16, mem_flags, a, *offset)
+                        builder.ins().load(types::I16, mf, a, *offset)
                     } else {
-                        builder.ins().uload16(t, mem_flags, a, *offset)
+                        builder.ins().uload16(t, mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::SLoad32 { dst, ty, addr, offset } => {
+                NcirInst::SLoad32 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let target_ty = to_clif_type(*ty, ptr_ty);
                     let v = if target_ty == types::I32 {
-                        builder.ins().load(types::I32, mem_flags, a, *offset)
+                        builder.ins().load(types::I32, mf, a, *offset)
                     } else {
-                        builder.ins().sload32(mem_flags, a, *offset)
+                        builder.ins().sload32(mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::ULoad32 { dst, ty, addr, offset } => {
+                NcirInst::ULoad32 { dst, ty, addr, offset, flags } => {
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let target_ty = to_clif_type(*ty, ptr_ty);
                     let v = if target_ty == types::I32 {
-                        builder.ins().load(types::I32, mem_flags, a, *offset)
+                        builder.ins().load(types::I32, mf, a, *offset)
                     } else {
-                        builder.ins().uload32(mem_flags, a, *offset)
+                        builder.ins().uload32(mf, a, *offset)
                     };
                     vals.insert(*dst, v);
                 }
-                NcirInst::Store { val, addr, offset } => {
+                NcirInst::Store { val, addr, offset, flags } => {
                     let v = get_val(&vals, *val, &f.name)?;
                     let a = get_val(&vals, *addr, &f.name)?;
-                    builder.ins().store(mem_flags, v, a, *offset);
+                    let mf = decode_mem_flags(*flags);
+                    builder.ins().store(mf, v, a, *offset);
                 }
-                NcirInst::Store8 { val, addr, offset } => {
+                NcirInst::Store8 { val, addr, offset, flags } => {
                     let v = get_val(&vals, *val, &f.name)?;
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     if builder.func.dfg.value_type(v) == types::I8 {
-                        builder.ins().store(mem_flags, v, a, *offset);
+                        builder.ins().store(mf, v, a, *offset);
                     } else {
-                        builder.ins().istore8(mem_flags, v, a, *offset);
+                        builder.ins().istore8(mf, v, a, *offset);
                     }
                 }
-                NcirInst::Store16 { val, addr, offset } => {
+                NcirInst::Store16 { val, addr, offset, flags } => {
                     let v = get_val(&vals, *val, &f.name)?;
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     if builder.func.dfg.value_type(v) == types::I16 {
-                        builder.ins().store(mem_flags, v, a, *offset);
+                        builder.ins().store(mf, v, a, *offset);
                     } else {
-                        builder.ins().istore16(mem_flags, v, a, *offset);
+                        builder.ins().istore16(mf, v, a, *offset);
                     }
                 }
-                NcirInst::Store32 { val, addr, offset } => {
+                NcirInst::Store32 { val, addr, offset, flags } => {
                     let v = get_val(&vals, *val, &f.name)?;
                     let a = get_val(&vals, *addr, &f.name)?;
+                    let mf = decode_mem_flags(*flags);
                     let vt = builder.func.dfg.value_type(v);
                     if vt == types::I32 {
-                        builder.ins().store(mem_flags, v, a, *offset);
+                        builder.ins().store(mf, v, a, *offset);
                     } else if vt == types::I64 {
-                        builder.ins().istore32(mem_flags, v, a, *offset);
+                        builder.ins().istore32(mf, v, a, *offset);
                     } else {
                         let w = builder.ins().uextend(types::I32, v);
-                        builder.ins().store(mem_flags, w, a, *offset);
+                        builder.ins().store(mf, w, a, *offset);
                     }
                 }
 
@@ -1030,6 +1080,287 @@ fn lower_function(
                     builder.call_memset(frontend_config, d, vb, l);
                 }
 
+                // Hardware atomics & memory ordering
+                NcirInst::AtomicRmw { dst, atomic_op, ty, addr, val } => {
+                    let t = to_clif_type(*ty, ptr_ty);
+                    let a = coerce_to(&mut builder, get_val(&vals, *addr, &f.name)?, ptr_ty);
+                    let v = coerce_to(&mut builder, get_val(&vals, *val, &f.name)?, t);
+                    let rmw_op = match *atomic_op {
+                        0 => AtomicRmwOp::Add,
+                        1 => AtomicRmwOp::Sub,
+                        2 => AtomicRmwOp::Xchg,
+                        3 => AtomicRmwOp::And,
+                        4 => AtomicRmwOp::Or,
+                        5 => AtomicRmwOp::Xor,
+                        other => return Err(format!("Fn '{}': invalid AtomicRmw op {other}", f.name)),
+                    };
+                    let old = builder.ins().atomic_rmw(t, mem_flags, rmw_op, a, v);
+                    vals.insert(*dst, old);
+                }
+                NcirInst::AtomicCas { dst, ty, addr, expected, replacement } => {
+                    let t = to_clif_type(*ty, ptr_ty);
+                    let a = coerce_to(&mut builder, get_val(&vals, *addr, &f.name)?, ptr_ty);
+                    let e = coerce_to(&mut builder, get_val(&vals, *expected, &f.name)?, t);
+                    let r = coerce_to(&mut builder, get_val(&vals, *replacement, &f.name)?, t);
+                    let old = builder.ins().atomic_cas(mem_flags, a, e, r);
+                    vals.insert(*dst, old);
+                }
+                NcirInst::Fence => {
+                    builder.ins().fence();
+                }
+                NcirInst::AtomicLoad { dst, ty, addr } => {
+                    let t = to_clif_type(*ty, ptr_ty);
+                    let a = coerce_to(&mut builder, get_val(&vals, *addr, &f.name)?, ptr_ty);
+                    let v = builder.ins().atomic_load(t, mem_flags, a);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::AtomicStore { val, ty, addr } => {
+                    let t = to_clif_type(*ty, ptr_ty);
+                    let a = coerce_to(&mut builder, get_val(&vals, *addr, &f.name)?, ptr_ty);
+                    let v = coerce_to(&mut builder, get_val(&vals, *val, &f.name)?, t);
+                    builder.ins().atomic_store(mem_flags, v, a);
+                }
+
+                // 128-bit SIMD
+                NcirInst::VLoad { dst, lane, addr, offset, flags } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let a = coerce_to(&mut builder, get_val(&vals, *addr, &f.name)?, ptr_ty);
+                    let v = builder.ins().load(vty, decode_mem_flags(*flags), a, *offset);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VStore { val, addr, offset, flags } => {
+                    let v = get_val(&vals, *val, &f.name)?;
+                    let a = coerce_to(&mut builder, get_val(&vals, *addr, &f.name)?, ptr_ty);
+                    builder.ins().store(decode_mem_flags(*flags), v, a, *offset);
+                }
+                NcirInst::VSplat { dst, lane, src } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let elem_ty = vty.lane_type();
+                    let s = coerce_to(&mut builder, get_val(&vals, *src, &f.name)?, elem_ty);
+                    let v = builder.ins().splat(vty, s);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VAdd { dst, lane, a, b } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, vty);
+                    let vb = ensure_vec_type(&mut builder, get_val(&vals, *b, &f.name)?, vty);
+                    let v = if vty.lane_type().is_float() {
+                        builder.ins().fadd(va, vb)
+                    } else {
+                        builder.ins().iadd(va, vb)
+                    };
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VSub { dst, lane, a, b } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, vty);
+                    let vb = ensure_vec_type(&mut builder, get_val(&vals, *b, &f.name)?, vty);
+                    let v = if vty.lane_type().is_float() {
+                        builder.ins().fsub(va, vb)
+                    } else {
+                        builder.ins().isub(va, vb)
+                    };
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VMul { dst, lane, a, b } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, vty);
+                    let vb = ensure_vec_type(&mut builder, get_val(&vals, *b, &f.name)?, vty);
+                    let v = if vty.lane_type().is_float() {
+                        builder.ins().fmul(va, vb)
+                    } else {
+                        builder.ins().imul(va, vb)
+                    };
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VDiv { dst, lane, a, b } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, vty);
+                    let vb = ensure_vec_type(&mut builder, get_val(&vals, *b, &f.name)?, vty);
+                    let v = builder.ins().fdiv(va, vb);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VNeg { dst, lane, a } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, vty);
+                    let v = if vty.lane_type().is_float() {
+                        builder.ins().fneg(va)
+                    } else {
+                        builder.ins().ineg(va)
+                    };
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VAbs { dst, lane, a } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, vty);
+                    let v = if vty.lane_type().is_float() {
+                        builder.ins().fabs(va)
+                    } else {
+                        builder.ins().iabs(va)
+                    };
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VSqrt { dst, lane, a } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, vty);
+                    let v = builder.ins().sqrt(va);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VBand { dst, a, b } => {
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, types::I8X16);
+                    let vb = ensure_vec_type(&mut builder, get_val(&vals, *b, &f.name)?, types::I8X16);
+                    let v = builder.ins().band(va, vb);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VBor { dst, a, b } => {
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, types::I8X16);
+                    let vb = ensure_vec_type(&mut builder, get_val(&vals, *b, &f.name)?, types::I8X16);
+                    let v = builder.ins().bor(va, vb);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VBxor { dst, a, b } => {
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, types::I8X16);
+                    let vb = ensure_vec_type(&mut builder, get_val(&vals, *b, &f.name)?, types::I8X16);
+                    let v = builder.ins().bxor(va, vb);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VBnot { dst, a } => {
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, types::I8X16);
+                    let v = builder.ins().bnot(va);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VMin { dst, lane, signed, a, b } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, vty);
+                    let vb = ensure_vec_type(&mut builder, get_val(&vals, *b, &f.name)?, vty);
+                    let v = if vty.lane_type().is_float() {
+                        builder.ins().fmin(va, vb)
+                    } else if vty == types::I64X2 {
+                        let cc = if *signed != 0 { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
+                        let mask = builder.ins().icmp(cc, va, vb);
+                        builder.ins().bitselect(mask, va, vb)
+                    } else if *signed != 0 {
+                        builder.ins().smin(va, vb)
+                    } else {
+                        builder.ins().umin(va, vb)
+                    };
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VMax { dst, lane, signed, a, b } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, vty);
+                    let vb = ensure_vec_type(&mut builder, get_val(&vals, *b, &f.name)?, vty);
+                    let v = if vty.lane_type().is_float() {
+                        builder.ins().fmax(va, vb)
+                    } else if vty == types::I64X2 {
+                        let cc = if *signed != 0 { IntCC::SignedGreaterThan } else { IntCC::UnsignedGreaterThan };
+                        let mask = builder.ins().icmp(cc, va, vb);
+                        builder.ins().bitselect(mask, va, vb)
+                    } else if *signed != 0 {
+                        builder.ins().smax(va, vb)
+                    } else {
+                        builder.ins().umax(va, vb)
+                    };
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VCmp { dst, lane, cc, a, b } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, vty);
+                    let vb = ensure_vec_type(&mut builder, get_val(&vals, *b, &f.name)?, vty);
+                    let v = if vty.lane_type().is_float() {
+                        let fcc = match *cc {
+                            0 => FloatCC::Equal,
+                            1 => FloatCC::NotEqual,
+                            2 => FloatCC::LessThan,
+                            3 => FloatCC::LessThanOrEqual,
+                            4 => FloatCC::GreaterThan,
+                            5 => FloatCC::GreaterThanOrEqual,
+                            6 => FloatCC::Ordered,
+                            7 => FloatCC::Unordered,
+                            8 => FloatCC::UnorderedOrEqual,
+                            9 => FloatCC::OrderedNotEqual,
+                            10 => FloatCC::UnorderedOrLessThan,
+                            11 => FloatCC::UnorderedOrLessThanOrEqual,
+                            12 => FloatCC::UnorderedOrGreaterThan,
+                            13 => FloatCC::UnorderedOrGreaterThanOrEqual,
+                            other => return Err(format!("Fn '{}': invalid VCmp FloatCC {other}", f.name)),
+                        };
+                        builder.ins().fcmp(fcc, va, vb)
+                    } else {
+                        let icc = match *cc {
+                            0 => IntCC::Equal,
+                            1 => IntCC::NotEqual,
+                            2 => IntCC::SignedLessThan,
+                            3 => IntCC::SignedLessThanOrEqual,
+                            4 => IntCC::SignedGreaterThan,
+                            5 => IntCC::SignedGreaterThanOrEqual,
+                            6 => IntCC::UnsignedLessThan,
+                            7 => IntCC::UnsignedLessThanOrEqual,
+                            8 => IntCC::UnsignedGreaterThan,
+                            9 => IntCC::UnsignedGreaterThanOrEqual,
+                            other => return Err(format!("Fn '{}': invalid VCmp IntCC {other}", f.name)),
+                        };
+                        builder.ins().icmp(icc, va, vb)
+                    };
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VBitselect { dst, cond, a, b } => {
+                    let c = ensure_vec_type(&mut builder, get_val(&vals, *cond, &f.name)?, types::I8X16);
+                    let va = ensure_vec_type(&mut builder, get_val(&vals, *a, &f.name)?, types::I8X16);
+                    let vb = ensure_vec_type(&mut builder, get_val(&vals, *b, &f.name)?, types::I8X16);
+                    let v = builder.ins().bitselect(c, va, vb);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VExtractLane { dst, lane, vec, idx } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let vv = ensure_vec_type(&mut builder, get_val(&vals, *vec, &f.name)?, vty);
+                    let v = builder.ins().extractlane(vv, *idx);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VInsertLane { dst, lane, vec, val, idx } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let vv = ensure_vec_type(&mut builder, get_val(&vals, *vec, &f.name)?, vty);
+                    let elem = coerce_to(&mut builder, get_val(&vals, *val, &f.name)?, vty.lane_type());
+                    let v = builder.ins().insertlane(vv, elem, *idx);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VBitmask { dst, lane, vec } => {
+                    let int_vty = match *lane {
+                        0 => types::I8X16,
+                        1 => types::I16X8,
+                        2 | 4 => types::I32X4,
+                        3 | 5 => types::I64X2,
+                        other => return Err(format!("Fn '{}': invalid VBitmask lane {other}", f.name)),
+                    };
+                    let vv = ensure_vec_type(&mut builder, get_val(&vals, *vec, &f.name)?, int_vty);
+                    let v = builder.ins().vhigh_bits(types::I32, vv);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VAllTrue { dst, lane, vec } => {
+                    let int_vty = match *lane {
+                        0 => types::I8X16,
+                        1 => types::I16X8,
+                        2 | 4 => types::I32X4,
+                        3 | 5 => types::I64X2,
+                        other => return Err(format!("Fn '{}': invalid VAllTrue lane {other}", f.name)),
+                    };
+                    let vv = ensure_vec_type(&mut builder, get_val(&vals, *vec, &f.name)?, int_vty);
+                    let b = builder.ins().vall_true(vv);
+                    let v = builder.ins().uextend(types::I32, b);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VAnyTrue { dst, vec } => {
+                    let vv = ensure_vec_type(&mut builder, get_val(&vals, *vec, &f.name)?, types::I8X16);
+                    let b = builder.ins().vany_true(vv);
+                    let v = builder.ins().uextend(types::I32, b);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::VBitcast { dst, lane, src } => {
+                    let vty = lane_to_clif_vec(*lane)?;
+                    let v = ensure_vec_type(&mut builder, get_val(&vals, *src, &f.name)?, vty);
+                    vals.insert(*dst, v);
+                }
+
                 // Terminators
                 NcirInst::Jump { target } => {
                     let tb = *blocks
@@ -1231,6 +1562,7 @@ mod tests {
                             ty: NcirType::Ptr,
                             addr: 1,
                             offset: 0,
+                            flags: 7,
                         },
                         NcirInst::Call {
                             dst: Some(3),
@@ -1272,7 +1604,154 @@ mod tests {
                 "Unexpected object magic for {triple}: got {:02x?}",
                 &out.object_bytes[..out.object_bytes.len().min(8)]
             );
-            assert!(out.clif_text.as_deref().unwrap_or("").contains("test_entry"));
+            let clif = out.clif_text.as_deref().unwrap_or("");
+            assert!(clif.contains("test_entry"));
+            assert!(clif.contains("readonly"), "missing readonly MemFlags in CLIF for {triple}");
+            assert!(clif.contains("notrap"), "missing notrap MemFlags in CLIF for {triple}");
+            assert!(clif.contains("can_move"), "missing can_move MemFlags in CLIF for {triple}");
+        }
+    }
+
+    #[test]
+    fn compiles_hardware_atomics_for_all_six_release_targets() {
+        let ncir = NcirModule {
+            pointer_size: 8,
+            opt_level: "speed".to_string(),
+            extern_funcs: vec![],
+            data_objects: vec![],
+            functions: vec![NcirFunction {
+                name: "atomic_test".to_string(),
+                exported: true,
+                params: vec![NcirType::Ptr, NcirType::I64],
+                returns: vec![NcirType::I64],
+                vars: vec![NcirType::Ptr, NcirType::I64],
+                stack_slots: vec![],
+                blocks: vec![NcirBlock {
+                    insts: vec![
+                        NcirInst::UseVar { dst: 0, var: 0 },
+                        NcirInst::UseVar { dst: 1, var: 1 },
+                        NcirInst::AtomicStore { val: 1, ty: NcirType::I64, addr: 0 },
+                        NcirInst::Fence,
+                        NcirInst::AtomicLoad { dst: 2, ty: NcirType::I64, addr: 0 },
+                        NcirInst::AtomicRmw { dst: 3, atomic_op: 0, ty: NcirType::I64, addr: 0, val: 1 },
+                        NcirInst::AtomicCas { dst: 4, ty: NcirType::I64, addr: 0, expected: 3, replacement: 2 },
+                        NcirInst::Return { val: Some(4) },
+                    ],
+                }],
+            }],
+        };
+        let targets = [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ];
+        for triple in targets {
+            let out = compile_module(&ncir, Some("speed"), true, Some(triple))
+                .unwrap_or_else(|e| panic!("Atomics failed for {triple}: {e}"));
+            let clif = out.clif_text.as_deref().unwrap_or("");
+            assert!(clif.contains("atomic_rmw"), "missing atomic_rmw for {triple}");
+            assert!(clif.contains("atomic_cas"), "missing atomic_cas for {triple}");
+            assert!(clif.contains("fence"), "missing fence for {triple}");
+            assert!(clif.contains("atomic_load"), "missing atomic_load for {triple}");
+            assert!(clif.contains("atomic_store"), "missing atomic_store for {triple}");
+        }
+    }
+
+    #[test]
+    fn compiles_v128_simd_for_all_six_release_targets() {
+        let ncir = NcirModule {
+            pointer_size: 8,
+            opt_level: "speed".to_string(),
+            extern_funcs: vec![],
+            data_objects: vec![],
+            functions: vec![NcirFunction {
+                name: "simd_test".to_string(),
+                exported: true,
+                params: vec![NcirType::Ptr, NcirType::Ptr, NcirType::Ptr, NcirType::F32],
+                returns: vec![NcirType::I32],
+                vars: vec![NcirType::Ptr, NcirType::Ptr, NcirType::Ptr, NcirType::F32],
+                stack_slots: vec![],
+                blocks: vec![NcirBlock {
+                    insts: vec![
+                        NcirInst::UseVar { dst: 0, var: 0 },
+                        NcirInst::UseVar { dst: 1, var: 1 },
+                        NcirInst::UseVar { dst: 2, var: 2 },
+                        NcirInst::UseVar { dst: 3, var: 3 },
+                        // f32x4 load, splat, mul, add, fmin, fmax, fdiv, fneg, fabs, sqrt, fcmp, store
+                        NcirInst::VLoad { dst: 4, lane: 4, addr: 0, offset: 0, flags: 0 },
+                        NcirInst::VLoad { dst: 5, lane: 4, addr: 1, offset: 0, flags: 0 },
+                        NcirInst::VSplat { dst: 6, lane: 4, src: 3 },
+                        NcirInst::VMul { dst: 7, lane: 4, a: 4, b: 6 },
+                        NcirInst::VAdd { dst: 8, lane: 4, a: 7, b: 5 },
+                        NcirInst::VSub { dst: 9, lane: 4, a: 8, b: 5 },
+                        NcirInst::VDiv { dst: 10, lane: 4, a: 9, b: 6 },
+                        NcirInst::VMin { dst: 11, lane: 4, signed: 1, a: 10, b: 4 },
+                        NcirInst::VMax { dst: 12, lane: 4, signed: 1, a: 11, b: 5 },
+                        NcirInst::VAbs { dst: 13, lane: 4, a: 12 },
+                        NcirInst::VSqrt { dst: 14, lane: 4, a: 13 },
+                        NcirInst::VNeg { dst: 15, lane: 4, a: 14 },
+                        NcirInst::VStore { val: 15, addr: 2, offset: 0, flags: 0 },
+                        // i32x4 ops + i8x16 cmp + bitmask + all_true + any_true + extract/insert
+                        NcirInst::VLoad { dst: 16, lane: 2, addr: 0, offset: 0, flags: 0 },
+                        NcirInst::VLoad { dst: 17, lane: 2, addr: 1, offset: 0, flags: 0 },
+                        NcirInst::VAdd { dst: 18, lane: 2, a: 16, b: 17 },
+                        NcirInst::VMul { dst: 19, lane: 2, a: 18, b: 17 },
+                        NcirInst::VMin { dst: 20, lane: 2, signed: 1, a: 19, b: 16 },
+                        NcirInst::VMax { dst: 21, lane: 2, signed: 0, a: 20, b: 17 },
+                        NcirInst::VBand { dst: 22, a: 21, b: 16 },
+                        NcirInst::VBor { dst: 23, a: 22, b: 17 },
+                        NcirInst::VBxor { dst: 24, a: 23, b: 16 },
+                        NcirInst::VBnot { dst: 25, a: 24 },
+                        NcirInst::VCmp { dst: 26, lane: 0, cc: 0, a: 25, b: 16 },
+                        NcirInst::VBitselect { dst: 27, cond: 26, a: 16, b: 17 },
+                        NcirInst::VExtractLane { dst: 28, lane: 2, vec: 27, idx: 1 },
+                        NcirInst::VInsertLane { dst: 29, lane: 2, vec: 27, val: 28, idx: 2 },
+                        NcirInst::VBitmask { dst: 30, lane: 0, vec: 26 },
+                        NcirInst::VAllTrue { dst: 31, lane: 0, vec: 26 },
+                        NcirInst::VAnyTrue { dst: 32, vec: 29 },
+                        // f64x2 + i16x8 + i64x2 + i8x16 coverage
+                        NcirInst::VLoad { dst: 35, lane: 5, addr: 0, offset: 0, flags: 0 },
+                        NcirInst::VLoad { dst: 36, lane: 5, addr: 1, offset: 0, flags: 0 },
+                        NcirInst::VAdd { dst: 37, lane: 5, a: 35, b: 36 },
+                        NcirInst::VMul { dst: 38, lane: 5, a: 37, b: 36 },
+                        NcirInst::VDiv { dst: 39, lane: 5, a: 38, b: 35 },
+                        NcirInst::VSqrt { dst: 40, lane: 5, a: 39 },
+                        NcirInst::VMin { dst: 41, lane: 3, signed: 1, a: 40, b: 35 },
+                        NcirInst::VMax { dst: 42, lane: 3, signed: 0, a: 41, b: 36 },
+                        NcirInst::VMul { dst: 43, lane: 1, a: 42, b: 16 },
+                        NcirInst::VMul { dst: 44, lane: 3, a: 43, b: 17 },
+                        NcirInst::VAbs { dst: 45, lane: 3, a: 44 },
+                        NcirInst::VBitmask { dst: 46, lane: 1, vec: 45 },
+                        NcirInst::VBitmask { dst: 47, lane: 2, vec: 45 },
+                        NcirInst::VBitmask { dst: 48, lane: 3, vec: 45 },
+                        NcirInst::IAdd { dst: 33, a: 30, b: 31 },
+                        NcirInst::IAdd { dst: 49, a: 33, b: 32 },
+                        NcirInst::IAdd { dst: 50, a: 49, b: 46 },
+                        NcirInst::IAdd { dst: 51, a: 50, b: 47 },
+                        NcirInst::IAdd { dst: 34, a: 51, b: 48 },
+                        NcirInst::Return { val: Some(34) },
+                    ],
+                }],
+            }],
+        };
+        let targets = [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ];
+        for triple in targets {
+            let out = compile_module(&ncir, Some("speed"), true, Some(triple))
+                .unwrap_or_else(|e| panic!("v128 SIMD failed for {triple}: {e}"));
+            let clif = out.clif_text.as_deref().unwrap_or("");
+            assert!(clif.contains("f32x4"), "missing f32x4 for {triple}");
+            assert!(clif.contains("splat"), "missing splat for {triple}");
+            assert!(clif.contains("vhigh_bits"), "missing vhigh_bits for {triple}");
         }
     }
 }

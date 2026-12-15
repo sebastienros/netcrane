@@ -5,6 +5,7 @@ using System.Collections.Immutable;
 using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
+using System.Text.Json;
 using NetCrane.Frontend.IL;
 
 namespace NetCrane.Frontend.TypeSystem;
@@ -14,6 +15,9 @@ public sealed class AssemblyUniverse : IDisposable
     private readonly List<LoadedAssembly> _assemblies = new();
     private readonly Dictionary<string, LoadedAssembly> _byName = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _searchDirs = new();
+    private readonly Dictionary<string, string> _depsDllPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Dictionary<string, string>> _exportedForwardsCache = new(StringComparer.OrdinalIgnoreCase);
+    private string? _sharedFrameworkDir;
 
     private readonly Dictionary<(int AsmIdx, TypeDefinitionHandle Handle, string ArgKey), DefinedTypeDesc> _definedTypes = new();
     private readonly Dictionary<TypeDesc, SzArrayTypeDesc> _szArrays = new();
@@ -73,6 +77,16 @@ public sealed class AssemblyUniverse : IDisposable
         AddSearchDir(Path.GetDirectoryName(Path.GetFullPath(coreLibPath)));
         AddSearchDir(Path.GetDirectoryName(Path.GetFullPath(entryAssemblyPath)));
 
+        string runtimeLoc = typeof(object).Assembly.Location;
+        if (!string.IsNullOrEmpty(runtimeLoc))
+        {
+            string? fwDir = Path.GetDirectoryName(runtimeLoc);
+            if (!string.IsNullOrEmpty(fwDir) && Directory.Exists(fwDir))
+                _sharedFrameworkDir = fwDir;
+        }
+
+        LoadDepsJson(entryAssemblyPath);
+
         CoreLib = LoadAssemblyFile(coreLibPath);
         InitWellKnownTypes();
 
@@ -86,6 +100,110 @@ public sealed class AssemblyUniverse : IDisposable
         }
 
         EntryAssembly = LoadAssemblyFile(entryAssemblyPath);
+    }
+
+    private void LoadDepsJson(string entryAssemblyPath)
+    {
+        string fullEntry = Path.GetFullPath(entryAssemblyPath);
+        string? entryDir = Path.GetDirectoryName(fullEntry);
+        if (string.IsNullOrEmpty(entryDir)) return;
+
+        string baseName = Path.GetFileNameWithoutExtension(fullEntry);
+        string depsPath = Path.Combine(entryDir, baseName + ".deps.json");
+        if (!File.Exists(depsPath)) return;
+
+        string? nugetRoot = Environment.GetEnvironmentVariable("NUGET_PACKAGES");
+        if (string.IsNullOrWhiteSpace(nugetRoot))
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(home))
+                nugetRoot = Path.Combine(home, ".nuget", "packages");
+        }
+
+        try
+        {
+            using var stream = File.OpenRead(depsPath);
+            using var doc = JsonDocument.Parse(stream);
+            var root = doc.RootElement;
+
+            var libPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (root.TryGetProperty("libraries", out var libsEl) && libsEl.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var lib in libsEl.EnumerateObject())
+                {
+                    if (lib.Value.TryGetProperty("path", out var pEl) && pEl.ValueKind == JsonValueKind.String)
+                    {
+                        string? p = pEl.GetString();
+                        if (!string.IsNullOrEmpty(p)) libPaths[lib.Name] = p;
+                    }
+                }
+            }
+
+            if (root.TryGetProperty("targets", out var targetsEl) && targetsEl.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var target in targetsEl.EnumerateObject())
+                {
+                    if (target.Value.ValueKind != JsonValueKind.Object) continue;
+                    foreach (var pkg in target.Value.EnumerateObject())
+                    {
+                        if (pkg.Value.ValueKind != JsonValueKind.Object) continue;
+                        libPaths.TryGetValue(pkg.Name, out string? pkgRelPath);
+
+                        if (pkg.Value.TryGetProperty("runtime", out var rtEl) && rtEl.ValueKind == JsonValueKind.Object)
+                        {
+                            foreach (var asset in rtEl.EnumerateObject())
+                            {
+                                RegisterDepsAsset(asset.Name, entryDir, nugetRoot, pkgRelPath);
+                            }
+                        }
+                        if (pkg.Value.TryGetProperty("runtimeTargets", out var rtTargetsEl) && rtTargetsEl.ValueKind == JsonValueKind.Object)
+                        {
+                            foreach (var asset in rtTargetsEl.EnumerateObject())
+                            {
+                                if (asset.Value.TryGetProperty("assetType", out var atEl) &&
+                                    !string.Equals(atEl.GetString(), "runtime", StringComparison.OrdinalIgnoreCase))
+                                    continue;
+                                RegisterDepsAsset(asset.Name, entryDir, nugetRoot, pkgRelPath);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed or partial .deps.json files; fall back to normal directory probing
+        }
+    }
+
+    private void RegisterDepsAsset(string assetRelPath, string entryDir, string? nugetRoot, string? pkgRelPath)
+    {
+        if (!assetRelPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) return;
+        string normalized = assetRelPath.Replace('/', Path.DirectorySeparatorChar);
+        string fileName = Path.GetFileName(normalized);
+        string asmName = Path.GetFileNameWithoutExtension(fileName);
+        if (string.IsNullOrEmpty(asmName) || _depsDllPaths.ContainsKey(asmName)) return;
+
+        string localFlat = Path.Combine(entryDir, fileName);
+        if (File.Exists(localFlat))
+        {
+            _depsDllPaths[asmName] = localFlat;
+            return;
+        }
+        string localRel = Path.Combine(entryDir, normalized);
+        if (File.Exists(localRel))
+        {
+            _depsDllPaths[asmName] = localRel;
+            return;
+        }
+        if (!string.IsNullOrEmpty(nugetRoot) && !string.IsNullOrEmpty(pkgRelPath))
+        {
+            string nugetCandidate = Path.Combine(nugetRoot, pkgRelPath.Replace('/', Path.DirectorySeparatorChar), normalized);
+            if (File.Exists(nugetCandidate))
+            {
+                _depsDllPaths[asmName] = nugetCandidate;
+            }
+        }
     }
 
     private void AddSearchDir(string? dir)
@@ -642,38 +760,27 @@ public sealed class AssemblyUniverse : IDisposable
             targetAsmName = r.GetString(r.GetAssemblyReference((AssemblyReferenceHandle)topScope).Name);
         }
 
-        // 1. Check specific assembly if loaded or loadable
-        if (targetAsmName is not null)
+        // 1. Always unify CoreLib types first when referenced through a standard BCL facade
+        if (targetAsmName is not null && IsCoreLibFacadeName(targetAsmName) &&
+            CoreLib.TypesByFullName.TryGetValue(fullName, out var coreFirst))
         {
-            if (_byName.TryGetValue(targetAsmName, out var loaded) &&
-                loaded.TypesByFullName.TryGetValue(fullName, out var h1))
-            {
-                return GetDefinedType(loaded, h1, Array.Empty<TypeDesc>());
-            }
-
-            // Try loading from search dirs if not a standard BCL facade
-            if (!IsCoreLibFacadeName(targetAsmName))
-            {
-                foreach (var dir in _searchDirs)
-                {
-                    string candidate = Path.Combine(dir, targetAsmName + ".dll");
-                    if (File.Exists(candidate))
-                    {
-                        var newly = LoadAssemblyFile(candidate);
-                        if (newly.TypesByFullName.TryGetValue(fullName, out var h2))
-                            return GetDefinedType(newly, h2, Array.Empty<TypeDesc>());
-                    }
-                }
-            }
+            return GetDefinedType(CoreLib, coreFirst, Array.Empty<TypeDesc>());
         }
 
-        // 2. Fallback to CoreLib (handles System.Runtime, System.Console, System.Private.CoreLib, mscorlib, netstandard!)
+        // 2. Check specific assembly: already loaded -> .deps.json -> search dirs -> upstream pure-IL shared framework
+        if (targetAsmName is not null)
+        {
+            var found = TryResolveFromAssemblyName(targetAsmName, fullName, depth: 0);
+            if (found is not null) return found;
+        }
+
+        // 3. Fallback to CoreLib (handles System.Runtime, System.Console, System.Private.CoreLib, mscorlib, netstandard!)
         if (CoreLib.TypesByFullName.TryGetValue(fullName, out var coreH))
         {
             return GetDefinedType(CoreLib, coreH, Array.Empty<TypeDesc>());
         }
 
-        // 3. Fallback search across all loaded assemblies
+        // 4. Fallback search across all loaded assemblies
         foreach (var asm in _assemblies)
         {
             if (asm.TypesByFullName.TryGetValue(fullName, out var h3))
@@ -682,6 +789,123 @@ public sealed class AssemblyUniverse : IDisposable
 
         throw new InvalidOperationException($"Could not resolve TypeReference '{fullName}' (from assembly '{targetAsmName ?? scopeAsm.Name}')");
     }
+
+    private DefinedTypeDesc? TryResolveFromAssemblyName(string asmName, string fullName, int depth)
+    {
+        if (depth > 4) return null;
+
+        // Already loaded?
+        if (_byName.TryGetValue(asmName, out var loaded))
+        {
+            if (loaded.TypesByFullName.TryGetValue(fullName, out var h1))
+                return GetDefinedType(loaded, h1, Array.Empty<TypeDesc>());
+            var fwd = TryFollowExportedType(loaded.Path, asmName, fullName, depth);
+            if (fwd is not null) return fwd;
+        }
+
+        // NuGet / local runtime asset from .deps.json
+        if (_depsDllPaths.TryGetValue(asmName, out var depsPath) && File.Exists(depsPath))
+        {
+            var newly = LoadAssemblyFile(depsPath);
+            if (newly.TypesByFullName.TryGetValue(fullName, out var hd))
+                return GetDefinedType(newly, hd, Array.Empty<TypeDesc>());
+            var fwd = TryFollowExportedType(depsPath, asmName, fullName, depth);
+            if (fwd is not null) return fwd;
+        }
+
+        // Local search directories (if not a standard CoreLib facade)
+        if (!IsCoreLibFacadeName(asmName))
+        {
+            foreach (var dir in _searchDirs)
+            {
+                string candidate = Path.Combine(dir, asmName + ".dll");
+                if (File.Exists(candidate))
+                {
+                    var newly = LoadAssemblyFile(candidate);
+                    if (newly.TypesByFullName.TryGetValue(fullName, out var h2))
+                        return GetDefinedType(newly, h2, Array.Empty<TypeDesc>());
+                }
+            }
+        }
+
+        // Selective upstream pure-IL shared framework assembly loading (e.g., System.Linq, System.Text.RegularExpressions,
+        // System.Collections.Immutable, System.Collections.Specialized) — NEVER loads System.Private.CoreLib / mscorlib.
+        if (_sharedFrameworkDir is not null && !IsForbiddenUpstreamCoreName(asmName))
+        {
+            string fwCandidate = Path.Combine(_sharedFrameworkDir, asmName + ".dll");
+            if (File.Exists(fwCandidate))
+            {
+                // First follow ECMA-335 ExportedType type-forwarders without loading pure facades into _assemblies
+                var fwd = TryFollowExportedType(fwCandidate, asmName, fullName, depth);
+                if (fwd is not null) return fwd;
+
+                if (!IsPureCoreFacadeOnly(asmName))
+                {
+                    var newly = LoadAssemblyFile(fwCandidate);
+                    if (newly.TypesByFullName.TryGetValue(fullName, out var hfw))
+                        return GetDefinedType(newly, hfw, Array.Empty<TypeDesc>());
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private DefinedTypeDesc? TryFollowExportedType(string dllPath, string asmName, string fullName, int depth)
+    {
+        var forwards = GetExportedTypeForwards(dllPath, asmName);
+        int plusIdx = fullName.IndexOf('+');
+        string topName = plusIdx >= 0 ? fullName[..plusIdx] : fullName;
+        if (!forwards.TryGetValue(topName, out string? targetAsm) ||
+            targetAsm.Equals(asmName, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (CoreLib.TypesByFullName.TryGetValue(fullName, out var coreH))
+            return GetDefinedType(CoreLib, coreH, Array.Empty<TypeDesc>());
+
+        return TryResolveFromAssemblyName(targetAsm, fullName, depth + 1);
+    }
+
+    private Dictionary<string, string> GetExportedTypeForwards(string dllPath, string asmName)
+    {
+        if (_exportedForwardsCache.TryGetValue(asmName, out var cached))
+            return cached;
+
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        _exportedForwardsCache[asmName] = map;
+        try
+        {
+            using var fs = File.OpenRead(dllPath);
+            using var pe = new PEReader(fs);
+            var r = pe.GetMetadataReader();
+            foreach (var eth in r.ExportedTypes)
+            {
+                var et = r.GetExportedType(eth);
+                if (!et.IsForwarder || et.Implementation.Kind != HandleKind.AssemblyReference) continue;
+                string ns = r.GetString(et.Namespace);
+                string name = r.GetString(et.Name);
+                string full = string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
+                string targetAsm = r.GetString(r.GetAssemblyReference((AssemblyReferenceHandle)et.Implementation).Name);
+                map[full] = targetAsm;
+            }
+        }
+        catch
+        {
+            // Ignore unreadable metadata
+        }
+        return map;
+    }
+
+    private static bool IsForbiddenUpstreamCoreName(string asmName) =>
+        asmName.Equals("System.Private.CoreLib", StringComparison.OrdinalIgnoreCase) ||
+        asmName.Equals("mscorlib", StringComparison.OrdinalIgnoreCase) ||
+        asmName.Equals("NetWasm.CoreLib", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsPureCoreFacadeOnly(string asmName) =>
+        asmName.Equals("System.Runtime", StringComparison.OrdinalIgnoreCase) ||
+        asmName.Equals("netstandard", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsCoreLibFacadeName(string asmName) =>
         asmName.Equals("System.Runtime", StringComparison.OrdinalIgnoreCase) ||

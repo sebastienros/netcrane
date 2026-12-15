@@ -226,13 +226,13 @@ public static class IntrinsicLowerer
             switch (name)
             {
                 case "get_Length":
-                    fn.Return(fn.Load(NcirType.I32, fn.UseVar(pVars[0]), TargetLayoutEngine.StringLengthOffset));
+                    fn.Return(fn.Load(NcirType.I32, fn.UseVar(pVars[0]), TargetLayoutEngine.StringLengthOffset, NcirMemFlags.ReadOnly));
                     break;
                 case "get_Chars":
                 {
                     uint str = fn.UseVar(pVars[0]);
                     uint idx = fn.UseVar(pVars[1]);
-                    uint len = fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset);
+                    uint len = fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset, NcirMemFlags.ReadOnly);
                     var bOk = fn.CreateBlock();
                     var bOob = fn.CreateBlock();
                     fn.BrIf(fn.ICmp("ult", idx, len), bOk, bOob);
@@ -251,10 +251,43 @@ public static class IntrinsicLowerer
                 case "FastAllocateString":
                 {
                     uint len = fn.UseVar(pVars[0]);
+                    int strTid = ctx.GetTypeId(ctx.Universe.StringType);
+                    if (ctx.HasInlineAllocationRuns)
+                    {
+                        // Inline bump-run fast path for small strings (len <= 112 -> bytes <= 238, slot <= 256):
+                        // runs are pre-zeroed by the collector so trailing NUL is already 0!
+                        int overhead = ctx.Gc == GcKind.Compact ? 8 : 1;
+                        var bCheckRun = fn.CreateBlock();
+                        var bFast = fn.CreateBlock();
+                        var bSlow = fn.CreateBlock();
+                        fn.BrIf(fn.ICmp("ule", len, fn.Icon(NcirType.I32, 112)), bCheckRun, bSlow);
+
+                        fn.SwitchToBlock(bCheckRun);
+                        uint len64 = fn.Conv("u_extend", NcirType.Ptr, len);
+                        uint bytes = fn.BinOp("i_add", fn.BinOp("ishl", len64, fn.Icon(NcirType.Ptr, 1)),
+                            fn.Icon(NcirType.Ptr, TargetLayoutEngine.StringDataOffset + 2));
+                        uint slot = fn.BinOp("band", fn.BinOp("i_add", bytes, fn.Icon(NcirType.Ptr, overhead + 15)), fn.Icon(NcirType.Ptr, ~15L));
+                        // containsRefs == false -> runIndex = (slot / 16 - 1) * 2; byteOffset = runIndex * 16 = (slot - 16) * 2
+                        uint byteOffset = fn.BinOp("ishl", fn.BinOp("i_sub", slot, fn.Icon(NcirType.Ptr, 16)), fn.Icon(NcirType.Ptr, 1));
+                        uint runsPtr = fn.Load(NcirType.Ptr, fn.GlobalAddr("collector_allocation_runs"), 0, NcirMemFlags.NoTrap);
+                        uint runEntry = fn.BinOp("i_add", runsPtr, byteOffset);
+                        uint cur = fn.Load(NcirType.Ptr, runEntry, 0, NcirMemFlags.NoTrap);
+                        uint end = fn.Load(NcirType.Ptr, runEntry, 8, NcirMemFlags.NoTrap);
+                        uint avail = fn.BinOp("i_sub", end, cur);
+                        fn.BrIf(fn.ICmp("uge", avail, slot), bFast, bSlow);
+
+                        fn.SwitchToBlock(bFast);
+                        fn.Store(fn.BinOp("i_add", cur, slot), runEntry, 0, NcirMemFlags.NoTrap);
+                        fn.Store32(fn.Icon(NcirType.I32, strTid), cur, 0, NcirMemFlags.NoTrap);
+                        fn.Store32(len, cur, TargetLayoutEngine.StringLengthOffset, NcirMemFlags.NoTrap);
+                        fn.Return(cur);
+
+                        fn.SwitchToBlock(bSlow);
+                    }
                     uint str = fn.Call("allocate_string", true,
                         fn.Icon(NcirType.I32, 0),
                         len,
-                        fn.Icon(NcirType.I32, ctx.GetTypeId(ctx.Universe.StringType)))!.Value;
+                        fn.Icon(NcirType.I32, strTid))!.Value;
                     var bOk = fn.CreateBlock();
                     var bOom = fn.CreateBlock();
                     fn.BrIf(fn.ICmp("ne", str, fn.Icon(NcirType.Ptr, 0)), bOk, bOom);
@@ -280,7 +313,7 @@ public static class IntrinsicLowerer
             if (name == "GetType")
             {
                 uint obj = fn.UseVar(pVars[0]);
-                uint tid = fn.Load(NcirType.I32, obj, 0);
+                uint tid = fn.Load(NcirType.I32, obj, 0, NcirMemFlags.ReadOnly);
                 uint typeObj = fn.Call("get_type_object", true, tid, fn.Icon(NcirType.I32, ctx.GetTypeId(ctx.Universe.RuntimeTypeType)))!.Value;
                 fn.Return(typeObj);
             }
@@ -328,10 +361,10 @@ public static class IntrinsicLowerer
                 case "get_FullName":
                 {
                     uint thisObj = fn.UseVar(pVars[0]);
-                    uint tid = fn.Load(NcirType.I32, thisObj, TargetLayoutEngine.ObjectHeaderSize);
+                    uint tid = fn.Load(NcirType.I32, thisObj, TargetLayoutEngine.ObjectHeaderSize, NcirMemFlags.ReadOnly);
                     string tbl = name == "get_Name" ? ctx.EnsureTypeNameTable() : ctx.EnsureTypeFullNameTable();
                     uint off = fn.BinOp("i_mul", fn.Conv("u_extend", NcirType.Ptr, tid), fn.Icon(NcirType.Ptr, 8));
-                    uint strPtr = fn.Load(NcirType.Ptr, fn.BinOp("i_add", fn.GlobalAddr(tbl), off), 0);
+                    uint strPtr = fn.Load(NcirType.Ptr, fn.BinOp("i_add", fn.GlobalAddr(tbl), off), 0, NcirMemFlags.RodataTable);
                     fn.Return(strPtr);
                     break;
                 }
@@ -638,7 +671,7 @@ public static class IntrinsicLowerer
             var ctor = ctx.Universe.GetDeclaredMethods(factoryTarget)
                 .FirstOrDefault(m => m.IsConstructor && m.ParamTypes.Length == 0 && ctx.World.ReachableMethods.Contains(m));
             if (ctor is not null)
-                fn.Call(ctor.SymbolName, false, obj);
+                fn.Call(ctx.GetMethodSymbol(ctor), false, obj);
             uint res = fn.Load(NcirType.Ptr, rf);
             fn.Call("root_frame_leave", false, rf);
             fn.Return(res);
@@ -646,9 +679,24 @@ public static class IntrinsicLowerer
             return;
         }
 
+        if (Vector128Intrinsics.CanHandle(method))
+        {
+            int argCount = method.ParamTypes.Length;
+            var args = new uint[argCount];
+            for (int i = 0; i < argCount; i++) args[i] = fn.UseVar(pVars[i]);
+            uint? sretAddr = method.ReturnType.IsStruct ? fn.UseVar(pVars[^1]) : null;
+            uint? rv = Vector128Intrinsics.Emit(ctx, fn, method, args, sretAddr);
+            if (method.ReturnType.Primitive == PrimitiveKind.Void || method.ReturnType.IsStruct)
+                fn.Return();
+            else
+                fn.Return(rv!.Value);
+            ctx.Module.Functions.Add(fn);
+            return;
+        }
+
         if ((decl == "System.Runtime.Intrinsics.Wasm.PackedSimd" && name == "get_IsSupported") ||
             (decl == "System.Collections.Generic.WasmSimdSort" && name == "TrySort") ||
-            (decl is "System.Runtime.Intrinsics.Vector64" or "System.Runtime.Intrinsics.Vector128"
+            (decl is "System.Runtime.Intrinsics.Vector64"
                 or "System.Runtime.Intrinsics.Vector256" or "System.Runtime.Intrinsics.Vector512"
                 or "System.Numerics.Vector" && name == "get_IsHardwareAccelerated"))
         {
@@ -680,6 +728,18 @@ public static class IntrinsicLowerer
         if (decl == "System.Threading.Volatile")
         {
             EmitVolatileIntrinsic(ctx, fn, method, pVars);
+            ctx.Module.Functions.Add(fn);
+            return;
+        }
+        if (decl == "System.Runtime.InteropServices.WebAssembly.NetCraneNative" && name == "ThreadStartManaged")
+        {
+            var threadType = ctx.Universe.TryResolveCoreType("System.Threading.Thread")
+                ?? throw new InvalidOperationException("System.Threading.Thread not found in CoreLib");
+            var tramp = ctx.Universe.GetDeclaredMethods(threadType).FirstOrDefault(m => m.Name == "RunThreadByHandle")
+                ?? throw new InvalidOperationException("System.Threading.Thread.RunThreadByHandle not found in CoreLib");
+            uint trampAddr = fn.FuncAddr(tramp.SymbolName);
+            uint osHandle = fn.Call("netcrane_thread_start", true, trampAddr, fn.UseVar(pVars[0]))!.Value;
+            fn.Return(osHandle);
             ctx.Module.Functions.Add(fn);
             return;
         }
@@ -986,64 +1046,101 @@ public static class IntrinsicLowerer
 
     private static void EmitInterlockedIntrinsic(CompilationContext ctx, NcirFunction fn, MethodDesc method, uint[] pVars)
     {
-        // NetWasm CoreLib is single-threaded, so Interlocked operations execute directly with write barriers for refs!
-        if (method.Name == "MemoryBarrier") { fn.Return(); return; }
+        if (method.Name is "MemoryBarrier" or "MemoryBarrierProcessWide") { fn.Fence(); fn.Return(); return; }
         uint loc = fn.UseVar(pVars[0]);
         var valTy = method.ReturnType;
         var ncTy = CompilationContext.ToNcirScalarType(valTy);
         bool isRef = valTy.IsReferenceType;
+        bool isFloat = ncTy is NcirType.F32 or NcirType.F64;
+        PrimitiveKind pk = valTy is DefinedTypeDesc dt && dt.IsEnum ? dt.EnumUnderlyingType!.Primitive : valTy.Primitive;
+        NcirType atomTy = isRef || valTy.IsByRef || valTy.IsPointer
+            ? NcirType.Ptr
+            : pk switch
+            {
+                PrimitiveKind.Boolean or PrimitiveKind.Byte or PrimitiveKind.SByte => NcirType.I8,
+                PrimitiveKind.Char or PrimitiveKind.Int16 or PrimitiveKind.UInt16 => NcirType.I16,
+                PrimitiveKind.Int32 or PrimitiveKind.UInt32 or PrimitiveKind.Single => NcirType.I32,
+                PrimitiveKind.Int64 or PrimitiveKind.UInt64 or PrimitiveKind.Double => NcirType.I64,
+                PrimitiveKind.IntPtr or PrimitiveKind.UIntPtr => NcirType.Ptr,
+                _ => ncTy
+            };
+        uint NarrowIfNeeded(uint v) => atomTy is NcirType.I8 or NcirType.I16 ? fn.Conv("i_reduce", atomTy, v) : v;
+        uint WidenResult(uint v)
+        {
+            if (isFloat) return fn.Conv("bitcast", ncTy, v);
+            if (atomTy is NcirType.I8 or NcirType.I16)
+            {
+                bool signed = pk is PrimitiveKind.SByte or PrimitiveKind.Int16;
+                return fn.Conv(signed ? "s_extend" : "u_extend", NcirType.I32, v);
+            }
+            return v;
+        }
 
         switch (method.Name)
         {
             case "Read":
-                fn.Return(fn.Load(ncTy, loc, 0));
+                fn.Return(WidenResult(fn.AtomicLoad(atomTy, loc)));
                 return;
             case "Exchange":
             {
-                uint oldVal = fn.Load(ncTy, loc, 0);
-                fn.Store(fn.UseVar(pVars[1]), loc, 0);
+                uint rawVal = fn.UseVar(pVars[1]);
+                uint bitsVal = isFloat ? fn.Conv("bitcast", atomTy, rawVal) : NarrowIfNeeded(rawVal);
+                uint oldBits = fn.AtomicRmw(NcirAtomicOp.Xchg, atomTy, loc, bitsVal);
                 if (ctx.EmitWriteBarriers && isRef) CompilationContext.EmitInlineWriteBarrier(ctx, fn, loc);
-                fn.Return(oldVal);
+                fn.Return(WidenResult(oldBits));
                 return;
             }
             case "CompareExchange":
             {
-                uint oldVal = fn.Load(ncTy, loc, 0);
-                uint newVal = fn.UseVar(pVars[1]);
-                uint cmpVal = fn.UseVar(pVars[2]);
-                var bSwap = fn.CreateBlock();
-                var bDone = fn.CreateBlock();
-                fn.BrIf(fn.ICmp("eq", oldVal, cmpVal), bSwap, bDone);
-                fn.SwitchToBlock(bSwap);
-                fn.Store(newVal, loc, 0);
-                if (ctx.EmitWriteBarriers && isRef) CompilationContext.EmitInlineWriteBarrier(ctx, fn, loc);
-                fn.Jump(bDone);
-                fn.SwitchToBlock(bDone);
-                fn.Return(oldVal);
+                uint rawNew = fn.UseVar(pVars[1]);
+                uint rawCmp = fn.UseVar(pVars[2]);
+                uint newBits = isFloat ? fn.Conv("bitcast", atomTy, rawNew) : NarrowIfNeeded(rawNew);
+                uint cmpBits = isFloat ? fn.Conv("bitcast", atomTy, rawCmp) : NarrowIfNeeded(rawCmp);
+                uint oldBits = fn.AtomicCas(atomTy, loc, cmpBits, newBits);
+                if (ctx.EmitWriteBarriers && isRef)
+                {
+                    var bWb = fn.CreateBlock();
+                    var bDone = fn.CreateBlock();
+                    fn.BrIf(fn.ICmp("eq", oldBits, cmpBits), bWb, bDone);
+                    fn.SwitchToBlock(bWb);
+                    CompilationContext.EmitInlineWriteBarrier(ctx, fn, loc);
+                    fn.Jump(bDone);
+                    fn.SwitchToBlock(bDone);
+                }
+                fn.Return(WidenResult(oldBits));
                 return;
             }
             case "Add":
             {
-                uint cur = fn.Load(ncTy, loc, 0);
-                uint sum = fn.BinOp("i_add", cur, fn.UseVar(pVars[1]));
-                fn.Store(sum, loc, 0);
-                fn.Return(sum);
+                uint delta = NarrowIfNeeded(fn.UseVar(pVars[1]));
+                uint oldVal = fn.AtomicRmw(NcirAtomicOp.Add, atomTy, loc, delta);
+                fn.Return(WidenResult(fn.BinOp("i_add", oldVal, delta)));
                 return;
             }
             case "Increment":
             {
-                uint cur = fn.Load(ncTy, loc, 0);
-                uint sum = fn.BinOp("i_add", cur, fn.Icon(ncTy, 1));
-                fn.Store(sum, loc, 0);
-                fn.Return(sum);
+                uint one = fn.Icon(atomTy, 1);
+                uint oldVal = fn.AtomicRmw(NcirAtomicOp.Add, atomTy, loc, one);
+                fn.Return(WidenResult(fn.BinOp("i_add", oldVal, one)));
                 return;
             }
             case "Decrement":
             {
-                uint cur = fn.Load(ncTy, loc, 0);
-                uint sum = fn.BinOp("i_sub", cur, fn.Icon(ncTy, 1));
-                fn.Store(sum, loc, 0);
-                fn.Return(sum);
+                uint one = fn.Icon(atomTy, 1);
+                uint oldVal = fn.AtomicRmw(NcirAtomicOp.Sub, atomTy, loc, one);
+                fn.Return(WidenResult(fn.BinOp("i_sub", oldVal, one)));
+                return;
+            }
+            case "And":
+            {
+                uint oldVal = fn.AtomicRmw(NcirAtomicOp.And, atomTy, loc, NarrowIfNeeded(fn.UseVar(pVars[1])));
+                fn.Return(WidenResult(oldVal));
+                return;
+            }
+            case "Or":
+            {
+                uint oldVal = fn.AtomicRmw(NcirAtomicOp.Or, atomTy, loc, NarrowIfNeeded(fn.UseVar(pVars[1])));
+                fn.Return(WidenResult(oldVal));
                 return;
             }
         }
@@ -1055,13 +1152,73 @@ public static class IntrinsicLowerer
         uint loc = fn.UseVar(pVars[0]);
         if (method.Name == "Read")
         {
-            fn.Return(EmitLoadTyped(fn, method.ReturnType, loc));
+            var t = method.ReturnType;
+            if (t.IsReferenceType || t.IsByRef || t.IsPointer)
+            {
+                fn.Return(fn.AtomicLoad(NcirType.Ptr, loc));
+                return;
+            }
+            PrimitiveKind pk = t is DefinedTypeDesc dt && dt.IsEnum ? dt.EnumUnderlyingType!.Primitive : t.Primitive;
+            switch (pk)
+            {
+                case PrimitiveKind.Boolean or PrimitiveKind.Byte:
+                    fn.Return(fn.Conv("u_extend", NcirType.I32, fn.AtomicLoad(NcirType.I8, loc))); return;
+                case PrimitiveKind.SByte:
+                    fn.Return(fn.Conv("s_extend", NcirType.I32, fn.AtomicLoad(NcirType.I8, loc))); return;
+                case PrimitiveKind.Char or PrimitiveKind.UInt16:
+                    fn.Return(fn.Conv("u_extend", NcirType.I32, fn.AtomicLoad(NcirType.I16, loc))); return;
+                case PrimitiveKind.Int16:
+                    fn.Return(fn.Conv("s_extend", NcirType.I32, fn.AtomicLoad(NcirType.I16, loc))); return;
+                case PrimitiveKind.Int32 or PrimitiveKind.UInt32:
+                    fn.Return(fn.AtomicLoad(NcirType.I32, loc)); return;
+                case PrimitiveKind.Int64 or PrimitiveKind.UInt64:
+                    fn.Return(fn.AtomicLoad(NcirType.I64, loc)); return;
+                case PrimitiveKind.IntPtr or PrimitiveKind.UIntPtr:
+                    fn.Return(fn.AtomicLoad(NcirType.Ptr, loc)); return;
+                case PrimitiveKind.Single:
+                    fn.Return(fn.Conv("bitcast", NcirType.F32, fn.AtomicLoad(NcirType.I32, loc))); return;
+                case PrimitiveKind.Double:
+                    fn.Return(fn.Conv("bitcast", NcirType.F64, fn.AtomicLoad(NcirType.I64, loc))); return;
+                default:
+                    uint v = EmitLoadTyped(fn, t, loc);
+                    fn.Fence();
+                    fn.Return(v);
+                    return;
+            }
         }
         else if (method.Name == "Write")
         {
             var t = method.ParamTypes[1];
-            EmitStoreTyped(fn, t, loc, fn.UseVar(pVars[1]));
-            if (ctx.EmitWriteBarriers && t.IsReferenceType) CompilationContext.EmitInlineWriteBarrier(ctx, fn, loc);
+            uint val = fn.UseVar(pVars[1]);
+            if (t.IsReferenceType || t.IsByRef || t.IsPointer)
+            {
+                fn.AtomicStore(NcirType.Ptr, val, loc);
+                if (ctx.EmitWriteBarriers && t.IsReferenceType) CompilationContext.EmitInlineWriteBarrier(ctx, fn, loc);
+                fn.Return();
+                return;
+            }
+            PrimitiveKind pk = t is DefinedTypeDesc dt && dt.IsEnum ? dt.EnumUnderlyingType!.Primitive : t.Primitive;
+            switch (pk)
+            {
+                case PrimitiveKind.Boolean or PrimitiveKind.Byte or PrimitiveKind.SByte:
+                    fn.AtomicStore(NcirType.I8, val, loc); break;
+                case PrimitiveKind.Char or PrimitiveKind.Int16 or PrimitiveKind.UInt16:
+                    fn.AtomicStore(NcirType.I16, val, loc); break;
+                case PrimitiveKind.Int32 or PrimitiveKind.UInt32:
+                    fn.AtomicStore(NcirType.I32, val, loc); break;
+                case PrimitiveKind.Int64 or PrimitiveKind.UInt64:
+                    fn.AtomicStore(NcirType.I64, val, loc); break;
+                case PrimitiveKind.IntPtr or PrimitiveKind.UIntPtr:
+                    fn.AtomicStore(NcirType.Ptr, val, loc); break;
+                case PrimitiveKind.Single:
+                    fn.AtomicStore(NcirType.I32, fn.Conv("bitcast", NcirType.I32, val), loc); break;
+                case PrimitiveKind.Double:
+                    fn.AtomicStore(NcirType.I64, fn.Conv("bitcast", NcirType.I64, val), loc); break;
+                default:
+                    fn.Fence();
+                    EmitStoreTyped(fn, t, loc, val);
+                    break;
+            }
             fn.Return();
         }
     }
@@ -1111,7 +1268,7 @@ public static class IntrinsicLowerer
                     fn.Icon(NcirType.I32, tid),
                     fn.Icon(NcirType.I32, l.ObjectRefBitmap.Any(b => b) ? 1 : 0))!.Value;
                 var ctor = ctx.Universe.GetDeclaredMethods(dt).FirstOrDefault(m => m.IsConstructor && m.ParamTypes.Length == 0 && ctx.World.ReachableMethods.Contains(m));
-                if (ctor is not null) fn.Call(ctor.SymbolName, false, obj);
+                if (ctor is not null) fn.Call(ctx.GetMethodSymbol(ctor), false, obj);
                 fn.Return(obj);
             }
             return;

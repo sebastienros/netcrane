@@ -6,9 +6,18 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <io.h>
 #else
+#include <pthread.h>
 #include <unistd.h>
+#endif
+
+#if defined(_MSC_VER)
+#define NC_THREAD_LOCAL __declspec(thread)
+#else
+#define NC_THREAD_LOCAL _Thread_local
 #endif
 
 #include "native_target.h"
@@ -192,11 +201,284 @@ _Static_assert(sizeof(NetWasmAllocationRun) == 16 &&
                    offsetof(NetWasmAllocationRun, cursor) == 0 &&
                    offsetof(NetWasmAllocationRun, end) == 8,
                "NetWasmAllocationRun ABI offsets must match NetCrane inline fast path");
-static ValueFrame *value_frame;
-static FrameArena value_frame_arena;
-static StackTraceFrame *stack_trace_frames;
-static u32 stack_trace_frame_capacity;
-static u32 stack_trace_frame_top;
+
+/* ============================================================================
+ * Per-Thread Managed Runtime State & Cooperative Stop-The-World GC Sync
+ * ============================================================================ */
+
+#ifdef _WIN32
+typedef CRITICAL_SECTION nc_rt_mutex_t;
+typedef CONDITION_VARIABLE nc_rt_cond_t;
+static inline void nc_rt_mutex_init(nc_rt_mutex_t *m) { InitializeCriticalSection(m); }
+static inline void nc_rt_mutex_lock(nc_rt_mutex_t *m) { EnterCriticalSection(m); }
+static inline void nc_rt_mutex_unlock(nc_rt_mutex_t *m) { LeaveCriticalSection(m); }
+static inline void nc_rt_cond_init(nc_rt_cond_t *c) { InitializeConditionVariable(c); }
+static inline void nc_rt_cond_broadcast(nc_rt_cond_t *c) { WakeAllConditionVariable(c); }
+static inline void nc_rt_cond_wait(nc_rt_cond_t *c, nc_rt_mutex_t *m) { SleepConditionVariableCS(c, m, INFINITE); }
+#else
+typedef pthread_mutex_t nc_rt_mutex_t;
+typedef pthread_cond_t nc_rt_cond_t;
+static inline void nc_rt_mutex_init(nc_rt_mutex_t *m) { pthread_mutex_init(m, NULL); }
+static inline void nc_rt_mutex_lock(nc_rt_mutex_t *m) { pthread_mutex_lock(m); }
+static inline void nc_rt_mutex_unlock(nc_rt_mutex_t *m) { pthread_mutex_unlock(m); }
+static inline void nc_rt_cond_init(nc_rt_cond_t *c) { pthread_cond_init(c, NULL); }
+static inline void nc_rt_cond_broadcast(nc_rt_cond_t *c) { pthread_cond_broadcast(c); }
+static inline void nc_rt_cond_wait(nc_rt_cond_t *c, nc_rt_mutex_t *m) { pthread_cond_wait(c, m); }
+#endif
+
+typedef struct NetWasmThreadState {
+    FrameArena *t_root_arena;
+    FrameArena t_own_root_arena;
+    ValueFrame *t_value_frame;
+    FrameArena t_value_frame_arena;
+    StackTraceFrame *t_stack_trace_frames;
+    u32 t_stack_trace_frame_capacity;
+    u32 t_stack_trace_frame_top;
+    ExceptionFrame *t_exception_frames;
+    u32 t_exception_frame_capacity;
+    u32 t_exception_frame_top;
+    u32 t_filter_search_floor;
+    u32 t_exception_filter_frames;
+    netwasm_reference_t t_dispatch_root;
+    uintptr_t t_allocation_root;
+    uintptr_t t_saved_root;
+    volatile int32_t in_gc_safe;
+    int32_t safe_depth;
+    struct NetWasmThreadState *next;
+    struct NetWasmThreadState *prev;
+} NetWasmThreadState;
+
+volatile int32_t netcrane_gc_stop_requested = 0;
+static volatile int32_t g_multithreaded_active = 0;
+static int32_t g_sync_initialized = 0;
+static int32_t g_stw_active = 0;
+static NetWasmThreadState *g_gc_owner_thread = NULL;
+static int32_t g_gc_lock_depth = 0;
+static nc_rt_mutex_t g_gc_lock;
+static nc_rt_mutex_t g_stw_lock;
+static nc_rt_cond_t g_stw_cv;
+static nc_rt_cond_t g_resume_cv;
+
+static NetWasmThreadState g_main_thread_state = {
+    .t_root_arena = &root_frame_arena,
+};
+static NetWasmThreadState *g_all_threads = &g_main_thread_state;
+static NC_THREAD_LOCAL NetWasmThreadState *g_tls_thread_state = NULL;
+
+static inline NetWasmThreadState *nc_cur_thread(void)
+{
+    NetWasmThreadState *ts = g_tls_thread_state;
+    return __builtin_expect(ts != NULL, 1) ? ts : &g_main_thread_state;
+}
+
+static void nc_rt_ensure_sync_init(void)
+{
+    if (!g_sync_initialized) {
+        nc_rt_mutex_init(&g_gc_lock);
+        nc_rt_mutex_init(&g_stw_lock);
+        nc_rt_cond_init(&g_stw_cv);
+        nc_rt_cond_init(&g_resume_cv);
+        g_main_thread_state.t_root_arena = &root_frame_arena;
+        g_all_threads = &g_main_thread_state;
+        g_tls_thread_state = &g_main_thread_state;
+        g_sync_initialized = 1;
+    }
+}
+
+void netcrane_gc_enable_multithreading(void)
+{
+    nc_rt_ensure_sync_init();
+    __atomic_store_n(&g_multithreaded_active, 1, __ATOMIC_RELEASE);
+}
+
+void netcrane_gc_enter_safe(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_multithreaded_active, __ATOMIC_ACQUIRE), 1)) {
+        return;
+    }
+    NetWasmThreadState *ts = nc_cur_thread();
+    if (ts->safe_depth++ > 0) {
+        return;
+    }
+    __atomic_store_n(&ts->in_gc_safe, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&netcrane_gc_stop_requested, __ATOMIC_SEQ_CST)) {
+        nc_rt_mutex_lock(&g_stw_lock);
+        nc_rt_cond_broadcast(&g_stw_cv);
+        nc_rt_mutex_unlock(&g_stw_lock);
+    }
+}
+
+void netcrane_gc_leave_safe(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_multithreaded_active, __ATOMIC_ACQUIRE), 1)) {
+        return;
+    }
+    NetWasmThreadState *ts = nc_cur_thread();
+    if (--ts->safe_depth > 0) {
+        return;
+    }
+    for (;;) {
+        __atomic_store_n(&ts->in_gc_safe, 0, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(!__atomic_load_n(&netcrane_gc_stop_requested, __ATOMIC_SEQ_CST), 1)) {
+            return;
+        }
+        nc_rt_mutex_lock(&g_stw_lock);
+        __atomic_store_n(&ts->in_gc_safe, 1, __ATOMIC_RELEASE);
+        nc_rt_cond_broadcast(&g_stw_cv);
+        while (__atomic_load_n(&netcrane_gc_stop_requested, __ATOMIC_ACQUIRE)) {
+            nc_rt_cond_wait(&g_resume_cv, &g_stw_lock);
+        }
+        nc_rt_mutex_unlock(&g_stw_lock);
+    }
+}
+
+void netcrane_gc_safepoint_slow(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_multithreaded_active, __ATOMIC_ACQUIRE), 1)) {
+        return;
+    }
+    NetWasmThreadState *ts = nc_cur_thread();
+    if (ts == g_gc_owner_thread) {
+        return;
+    }
+    nc_rt_mutex_lock(&g_stw_lock);
+    int32_t prev = __atomic_exchange_n(&ts->in_gc_safe, 1, __ATOMIC_SEQ_CST);
+    nc_rt_cond_broadcast(&g_stw_cv);
+    while (__atomic_load_n(&netcrane_gc_stop_requested, __ATOMIC_ACQUIRE)) {
+        nc_rt_cond_wait(&g_resume_cv, &g_stw_lock);
+    }
+    __atomic_store_n(&ts->in_gc_safe, prev, __ATOMIC_RELEASE);
+    nc_rt_mutex_unlock(&g_stw_lock);
+}
+
+static inline void nc_gc_lock(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_multithreaded_active, __ATOMIC_ACQUIRE), 1)) {
+        return;
+    }
+    NetWasmThreadState *ts = nc_cur_thread();
+    if (ts == g_gc_owner_thread) {
+        g_gc_lock_depth++;
+        return;
+    }
+    netcrane_gc_enter_safe();
+    nc_rt_mutex_lock(&g_gc_lock);
+    g_gc_owner_thread = ts;
+    g_gc_lock_depth = 1;
+    ts->safe_depth--;
+    __atomic_store_n(&ts->in_gc_safe, 0, __ATOMIC_RELEASE);
+}
+
+static inline void nc_gc_unlock(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_multithreaded_active, __ATOMIC_ACQUIRE), 1)) {
+        return;
+    }
+    if (--g_gc_lock_depth > 0) {
+        return;
+    }
+    if (g_stw_active) {
+        nc_rt_mutex_lock(&g_stw_lock);
+        g_stw_active = 0;
+        __atomic_store_n(&netcrane_gc_stop_requested, 0, __ATOMIC_RELEASE);
+        nc_rt_cond_broadcast(&g_resume_cv);
+        nc_rt_mutex_unlock(&g_stw_lock);
+    }
+    g_gc_owner_thread = NULL;
+    nc_rt_mutex_unlock(&g_gc_lock);
+}
+
+static void nc_stw_enter(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_multithreaded_active, __ATOMIC_ACQUIRE), 1)) {
+        return;
+    }
+    if (g_stw_active) {
+        return;
+    }
+    NetWasmThreadState *self = nc_cur_thread();
+    nc_rt_mutex_lock(&g_stw_lock);
+    g_stw_active = 1;
+    __atomic_store_n(&netcrane_gc_stop_requested, 1, __ATOMIC_SEQ_CST);
+    for (;;) {
+        int all_safe = 1;
+        for (NetWasmThreadState *t = g_all_threads; t != NULL; t = t->next) {
+            if (t == self) continue;
+            if (!__atomic_load_n(&t->in_gc_safe, __ATOMIC_ACQUIRE)) {
+                all_safe = 0;
+                break;
+            }
+        }
+        if (all_safe) break;
+        nc_rt_cond_wait(&g_stw_cv, &g_stw_lock);
+    }
+    nc_rt_mutex_unlock(&g_stw_lock);
+}
+
+static void nc_release_frame_arena(FrameArena *arena)
+{
+    FrameArenaChunk *chunk = arena->current;
+    if (chunk == NULL) return;
+    while (chunk->next != NULL) chunk = chunk->next;
+    while (chunk != NULL) {
+        FrameArenaChunk *prev = chunk->previous;
+        collector_release_metadata(chunk);
+        chunk = prev;
+    }
+    memset(arena, 0, sizeof(*arena));
+}
+
+void netcrane_gc_thread_attach(void)
+{
+    nc_rt_ensure_sync_init();
+    NetWasmThreadState *ts = (NetWasmThreadState *)calloc(1, sizeof(NetWasmThreadState));
+    if (ts == NULL) __builtin_trap();
+    ts->t_root_arena = &ts->t_own_root_arena;
+    ts->in_gc_safe = 0;
+
+    nc_rt_mutex_lock(&g_gc_lock);
+    ts->next = g_all_threads;
+    if (g_all_threads != NULL) g_all_threads->prev = ts;
+    g_all_threads = ts;
+    g_tls_thread_state = ts;
+    nc_rt_mutex_unlock(&g_gc_lock);
+}
+
+void netcrane_gc_thread_detach(void)
+{
+    NetWasmThreadState *ts = g_tls_thread_state;
+    if (ts == NULL || ts == &g_main_thread_state) return;
+
+    netcrane_gc_enter_safe();
+    nc_rt_mutex_lock(&g_gc_lock);
+    if (ts->prev != NULL) ts->prev->next = ts->next;
+    else g_all_threads = ts->next;
+    if (ts->next != NULL) ts->next->prev = ts->prev;
+    g_tls_thread_state = NULL;
+    nc_rt_mutex_unlock(&g_gc_lock);
+
+    nc_release_frame_arena(&ts->t_own_root_arena);
+    nc_release_frame_arena(&ts->t_value_frame_arena);
+    if (ts->t_stack_trace_frames != NULL) collector_release_metadata(ts->t_stack_trace_frames);
+    if (ts->t_exception_frames != NULL) collector_release_metadata(ts->t_exception_frames);
+    free(ts);
+}
+
+#define cur_root_arena (*nc_cur_thread()->t_root_arena)
+#define value_frame (nc_cur_thread()->t_value_frame)
+#define value_frame_arena (nc_cur_thread()->t_value_frame_arena)
+#define stack_trace_frames (nc_cur_thread()->t_stack_trace_frames)
+#define stack_trace_frame_capacity (nc_cur_thread()->t_stack_trace_frame_capacity)
+#define stack_trace_frame_top (nc_cur_thread()->t_stack_trace_frame_top)
+#define exception_frames (nc_cur_thread()->t_exception_frames)
+#define exception_frame_capacity (nc_cur_thread()->t_exception_frame_capacity)
+#define exception_frame_top (nc_cur_thread()->t_exception_frame_top)
+#define filter_search_floor (nc_cur_thread()->t_filter_search_floor)
+#define exception_filter_frames (nc_cur_thread()->t_exception_filter_frames)
+#define dispatch_root (nc_cur_thread()->t_dispatch_root)
+#define allocation_root (nc_cur_thread()->t_allocation_root)
+#define nc_saved_root (nc_cur_thread()->t_saved_root)
+
 static StackTraceSymbol *stack_trace_symbols;
 static u32 stack_trace_symbol_capacity;
 static u32 stack_trace_exception_field_offset;
@@ -204,14 +486,6 @@ static u32 stack_trace_string_type_id;
 static u32 stack_trace_initialized;
 /* Objects below this address are the compiler's, frozen in static data. */
 static netwasm_address_t static_data_end;
-static ExceptionFrame *exception_frames;
-static u32 exception_frame_capacity;
-static u32 exception_frame_top;
-static u32 filter_search_floor;
-/* The registered frames with filter clauses. A catch without filters registers its frame only while one is (the
-   compiler's FilterGuardedCatchFrame): with none, the first pass runs no filter, so a catch it cannot see changes
-   nothing it does, and the catch's landing pad selects its own clause (exception_catch_select). */
-static u32 exception_filter_frames;
 #ifndef NETWASM_RUNTIME_PACK
 static uintptr_t *tracked_allocations;
 static u32 tracked_capacity;
@@ -224,8 +498,6 @@ static u32 fail_next_allocation;
 static u32 component_active_allocation_count;
 static u32 fail_next_component_allocation;
 #endif
-static netwasm_reference_t dispatch_root;
-static uintptr_t allocation_root;
 
 netwasm_reference_t allocate_string(u32 value, u32 length, u32 type_id);
 static netwasm_reference_t *type_object_cache;
@@ -549,13 +821,15 @@ static void capture_stack_trace(netwasm_reference_t exception)
         }
     }
 
-    collector_register_roots(&exception, sizeof(exception));
+    uintptr_t prev_saved = nc_saved_root;
+    nc_saved_root = exception;
     netwasm_reference_t trace = allocate_string(
         0,
         length,
         stack_trace_string_type_id);
+    exception = (netwasm_reference_t)nc_saved_root;
+    nc_saved_root = prev_saved;
     if (trace == 0) {
-        collector_unregister_roots(&exception, sizeof(exception));
         return;
     }
     uint16_t *destination = (uint16_t *)(uintptr_t)(
@@ -585,7 +859,6 @@ static void capture_stack_trace(netwasm_reference_t exception)
     netwasm_reference_t *slot = (netwasm_reference_t *)(uintptr_t)(
         exception + stack_trace_exception_field_offset);
     collector_store_reference(exception, slot, trace);
-    collector_unregister_roots(&exception, sizeof(exception));
 }
 
 static void capture_stack_trace_if_missing(netwasm_reference_t exception)
@@ -603,10 +876,12 @@ static void capture_stack_trace_if_missing(netwasm_reference_t exception)
 
 static void collect_internal(void)
 {
+    nc_gc_lock();
     collector_collect();
 #ifndef NETWASM_RUNTIME_PACK
     collection_count++;
 #endif
+    nc_gc_unlock();
 }
 
 NETWASM_EXPORT("collect")
@@ -620,10 +895,12 @@ void collect(void)
 NETWASM_EXPORT("gc_collect_young")
 void gc_collect_young(void)
 {
+    nc_gc_lock();
     collector_collect_young();
 #ifndef NETWASM_RUNTIME_PACK
     collection_count++;
 #endif
+    nc_gc_unlock();
 }
 
 /* An embedder calls this when it is idle, between calls into the module: the collector collects when the
@@ -633,10 +910,15 @@ void gc_collect_young(void)
 NETWASM_EXPORT("collect_when_idle")
 u32 collect_when_idle(void)
 {
-    if (!collector_collect_when_idle()) return 0;
+    nc_gc_lock();
+    if (!collector_collect_when_idle()) {
+        nc_gc_unlock();
+        return 0;
+    }
 #ifndef NETWASM_RUNTIME_PACK
     collection_count++;
 #endif
+    nc_gc_unlock();
     return 1;
 }
 
@@ -648,10 +930,12 @@ u32 collect_when_idle(void)
 NETWASM_EXPORT("collect_when_quiet")
 u32 collect_when_quiet(void)
 {
+    nc_gc_lock();
     u32 collected = collector_collect_when_quiet();
 #ifndef NETWASM_RUNTIME_PACK
     if (collected != 0) collection_count++;
 #endif
+    nc_gc_unlock();
     return collected;
 }
 
@@ -762,24 +1046,20 @@ void track(void *allocation)
 }
 #endif
 
-static void enumerate_managed_roots(void)
+static void enumerate_thread_roots(NetWasmThreadState *ts)
 {
-    collector_trace_root_range(&dispatch_root, &dispatch_root + 1);
-    collector_trace_root_range(&allocation_root, &allocation_root + 1);
-#ifndef NETWASM_NO_FINALIZATION
-    collector_trace_root_range(&finalizer_root, &finalizer_root + 1);
-#endif
-    for (u32 index = 0; index < static_root_count; index++) {
-        netwasm_reference_t *slot =
-            (netwasm_reference_t *)(uintptr_t)static_roots[index];
-        collector_trace_root_range(slot, slot + 1);
+    collector_trace_root_range(&ts->t_dispatch_root, &ts->t_dispatch_root + 1);
+    collector_trace_root_range(&ts->t_allocation_root, &ts->t_allocation_root + 1);
+    collector_trace_root_range(&ts->t_saved_root, &ts->t_saved_root + 1);
+    FrameArena *ra = ts->t_root_arena;
+    if (ra != NULL) {
+        uintptr_t end = ra->cursor;
+        for (FrameArenaChunk *chunk = ra->current; chunk != NULL; chunk = chunk->previous) {
+            collector_trace_root_range(frame_arena_bytes(chunk), (void *)end);
+            if (chunk->previous != NULL) end = chunk->previous->saved_cursor;
+        }
     }
-    uintptr_t end = root_frame_arena.cursor;
-    for (FrameArenaChunk *chunk = root_frame_arena.current; chunk != NULL; chunk = chunk->previous) {
-        collector_trace_root_range(frame_arena_bytes(chunk), (void *)end);
-        if (chunk->previous != NULL) end = chunk->previous->saved_cursor;
-    }
-    for (ValueFrame *frame = value_frame; frame != NULL; frame = frame->previous) {
+    for (ValueFrame *frame = ts->t_value_frame; frame != NULL; frame = frame->previous) {
         uintptr_t tag = (uintptr_t)frame->chunk;
         if ((tag & VALUE_FRAME_MAPPED) == 0) continue;
         const u64 *references = &frame->references;
@@ -798,6 +1078,22 @@ static void enumerate_managed_roots(void)
     }
 }
 
+static void enumerate_managed_roots(void)
+{
+    nc_stw_enter();
+#ifndef NETWASM_NO_FINALIZATION
+    collector_trace_root_range(&finalizer_root, &finalizer_root + 1);
+#endif
+    for (u32 index = 0; index < static_root_count; index++) {
+        netwasm_reference_t *slot =
+            (netwasm_reference_t *)(uintptr_t)static_roots[index];
+        collector_trace_root_range(slot, slot + 1);
+    }
+    for (NetWasmThreadState *ts = g_all_threads; ts != NULL; ts = ts->next) {
+        enumerate_thread_roots(ts);
+    }
+}
+
 NETWASM_EXPORT("initialize")
 void initialize(
     netwasm_address_t static_data_limit,
@@ -807,6 +1103,7 @@ void initialize(
     if (initialized) {
         return;
     }
+    nc_rt_ensure_sync_init();
     static_data_end = static_data_limit;
 
     /*
@@ -990,7 +1287,7 @@ static inline u32 is_assignable_shared(netwasm_reference_t object, u32 target_ty
    load, which Binaryen inlines at every level. */
 static inline uintptr_t root_frame_mark(void)
 {
-    return root_frame_arena.cursor;
+    return cur_root_arena.cursor;
 }
 
 /* The frame arenas' marks, stored in place (frame_marks_capture returns them
@@ -1193,15 +1490,17 @@ static void dispatch_exception(netwasm_reference_t exception)
 NETWASM_EXPORT("begin_throw")
 void begin_throw(netwasm_reference_t exception)
 {
+    dispatch_root = exception;
     capture_stack_trace(exception);
-    dispatch_exception(exception);
+    dispatch_exception(dispatch_root);
 }
 
 NETWASM_EXPORT("begin_rethrow")
 void begin_rethrow(netwasm_reference_t exception)
 {
+    dispatch_root = exception;
     capture_stack_trace_if_missing(exception);
-    dispatch_exception(exception);
+    dispatch_exception(dispatch_root);
 }
 
 NETWASM_EXPORT("end_catch")
@@ -1522,6 +1821,9 @@ void register_types(netwasm_address_t table)
                 type_table_bitmap(table, type_table_read(table, layout + size_bits, bitmap_index_bits), bits, scratch),
                 bits, (netwasm_address_t)(uintptr_t)assignable_ids, count,
                 (flags >> 29) & 1, (flags >> 2) & 1);
+            if ((flags >> 8) & 1) {
+                type_data_kinds[id] = NETWASM_OBJECT_DATA_ARRAY;
+            }
             if ((flags >> 30) & 1) {
                 u32 value_size = type_table_read(table, layout + size_bits + bitmap_index_bits, size_bits);
                 u32 value_bits = (value_size + sizeof(netwasm_reference_t) - 1) / sizeof(netwasm_reference_t);
@@ -1533,6 +1835,14 @@ void register_types(netwasm_address_t table)
                     value_bits);
             }
         }
+    }
+}
+
+NETWASM_EXPORT("register_string_type")
+void register_string_type(u32 type_id)
+{
+    if (type_id < type_capacity) {
+        type_data_kinds[type_id] = NETWASM_OBJECT_DATA_STRING;
     }
 }
 
@@ -1662,17 +1972,28 @@ static inline __attribute__((always_inline)) void frame_arena_rewind(
 
 NETWASM_EXPORT("handle_new") u32 handle_new(netwasm_reference_t target)
 {
-    return strong_handle_table_create(&strong_handle_table, target);
+    uintptr_t prev_root = allocation_root;
+    allocation_root = target;
+    nc_gc_lock();
+    u32 h = strong_handle_table_create(&strong_handle_table, (netwasm_reference_t)allocation_root);
+    allocation_root = prev_root;
+    nc_gc_unlock();
+    return h;
 }
 
 NETWASM_EXPORT("handle_get") netwasm_reference_t handle_get(u32 handle)
 {
-    return strong_handle_table_get(&strong_handle_table, handle);
+    nc_gc_lock();
+    netwasm_reference_t res = strong_handle_table_get(&strong_handle_table, handle);
+    nc_gc_unlock();
+    return res;
 }
 
 NETWASM_EXPORT("handle_release") void handle_release(u32 handle)
 {
+    nc_gc_lock();
     strong_handle_table_release(&strong_handle_table, handle);
+    nc_gc_unlock();
 }
 
 
@@ -1681,18 +2002,19 @@ NETWASM_EXPORT("handle_release") void handle_release(u32 handle)
    its one caller, and so into every framed method, where it costs code but no executed instructions. */
 static netwasm_address_t root_frame_enter_slow(size_t slot_bytes)
 {
-    if (slot_bytes == 0 && root_frame_arena.current != NULL) {
-        return (netwasm_address_t)root_frame_arena.cursor;
+    FrameArena *arena = &cur_root_arena;
+    if (slot_bytes == 0 && arena->current != NULL) {
+        return (netwasm_address_t)arena->cursor;
     }
-    if (root_frame_arena.current == NULL) {
+    if (arena->current == NULL) {
         size_t capacity = slot_bytes > ROOT_ARENA_INITIAL_CAPACITY
             ? slot_bytes : ROOT_ARENA_INITIAL_CAPACITY;
-        void *initial = frame_arena_allocate_slow(&root_frame_arena, capacity);
+        void *initial = frame_arena_allocate_slow(arena, capacity);
         if (initial == NULL) return 0;
-        root_frame_arena.cursor = (uintptr_t)initial + slot_bytes;
+        arena->cursor = (uintptr_t)initial + slot_bytes;
         return (netwasm_address_t)(uintptr_t)initial;
     }
-    return (netwasm_address_t)(uintptr_t)frame_arena_allocate_slow(&root_frame_arena, slot_bytes);
+    return (netwasm_address_t)(uintptr_t)frame_arena_allocate_slow(arena, slot_bytes);
 }
 
 /* Inlined into every method with roots, so the common path is one bound test and a bump: an empty arena (all of its
@@ -1705,9 +2027,10 @@ netwasm_address_t root_frame_enter(u32 slot_count)
     }
     size_t slot_bytes = (size_t)slot_count * sizeof(netwasm_reference_t);
     /* Every managed root slot is published before a collecting safepoint. */
-    uintptr_t cursor = root_frame_arena.cursor;
-    if (__builtin_expect(slot_bytes - 1u < root_frame_arena.limit - cursor, 1)) {
-        root_frame_arena.cursor = cursor + slot_bytes;
+    FrameArena *arena = &cur_root_arena;
+    uintptr_t cursor = arena->cursor;
+    if (__builtin_expect(slot_bytes - 1u < arena->limit - cursor, 1)) {
+        arena->cursor = cursor + slot_bytes;
         return (netwasm_address_t)cursor;
     }
     return root_frame_enter_slow(slot_bytes);
@@ -1716,17 +2039,18 @@ netwasm_address_t root_frame_enter(u32 slot_count)
 /* root_frame_leave's cold half: a frame at the start of its chunk returns to the chunk before it, if any. */
 static void root_frame_leave_chunk(uintptr_t address)
 {
-    if (root_frame_arena.current == NULL) {
+    FrameArena *arena = &cur_root_arena;
+    if (arena->current == NULL) {
         __builtin_trap();
     }
-    if (root_frame_arena.current->previous != NULL) {
-        FrameArenaChunk *previous = root_frame_arena.current->previous;
-        root_frame_arena.current = previous;
-        root_frame_arena.begin = (uintptr_t)frame_arena_bytes(previous);
-        root_frame_arena.limit = root_frame_arena.begin + previous->capacity;
-        root_frame_arena.cursor = previous->saved_cursor;
+    if (arena->current->previous != NULL) {
+        FrameArenaChunk *previous = arena->current->previous;
+        arena->current = previous;
+        arena->begin = (uintptr_t)frame_arena_bytes(previous);
+        arena->limit = arena->begin + previous->capacity;
+        arena->cursor = previous->saved_cursor;
     } else {
-        root_frame_arena.cursor = address;
+        arena->cursor = address;
     }
 }
 
@@ -1736,9 +2060,10 @@ static void root_frame_leave_chunk(uintptr_t address)
 NETWASM_EXPORT("root_frame_leave")
 void root_frame_leave(netwasm_address_t frame)
 {
+    FrameArena *arena = &cur_root_arena;
     uintptr_t address = (uintptr_t)frame;
-    uintptr_t begin = root_frame_arena.begin;
-    if (__builtin_expect(((address - begin) > (root_frame_arena.cursor - begin)) |
+    uintptr_t begin = arena->begin;
+    if (__builtin_expect(((address - begin) > (arena->cursor - begin)) |
                          ((address % sizeof(netwasm_reference_t)) != 0), 0)) {
         __builtin_trap();
     }
@@ -1746,7 +2071,7 @@ void root_frame_leave(netwasm_address_t frame)
         root_frame_leave_chunk(address);
         return;
     }
-    root_frame_arena.cursor = address;
+    arena->cursor = address;
 }
 
 /* A landing pad's cell for the exception in flight: a one-slot root frame of its own, entered after the pad rewound the
@@ -1947,7 +2272,7 @@ void value_frame_leave_mapped(netwasm_address_t frame)
 
 static void root_frame_rewind(uintptr_t mark)
 {
-    FrameArena *arena = &root_frame_arena;
+    FrameArena *arena = &cur_root_arena;
     if (arena->current == NULL) {
         if (mark != 0) {
             __builtin_trap();
@@ -2149,10 +2474,12 @@ static __attribute__((noinline)) netwasm_reference_t allocate_registered(
     u32 type_id)
 {
     void *allocation;
+    nc_gc_lock();
     collect_for_allocation_test();
 #ifndef NETWASM_RUNTIME_PACK
     if (fail_next_allocation) {
         fail_next_allocation = 0;
+        nc_gc_unlock();
         return 0;
     }
 #endif
@@ -2162,6 +2489,7 @@ static __attribute__((noinline)) netwasm_reference_t allocate_registered(
     }
     allocation = allocate_typed(size, &type_descriptors[type_id]);
     if (allocation == NULL) {
+        nc_gc_unlock();
         return 0;
     }
     ((u32 *)allocation)[0] = type_id;
@@ -2172,6 +2500,7 @@ static __attribute__((noinline)) netwasm_reference_t allocate_registered(
     track(allocation);
     allocation_root = 0;
     type_data_kinds[type_id] = NETWASM_OBJECT_DATA_FIELDS;
+    nc_gc_unlock();
     return (netwasm_reference_t)(uintptr_t)allocation;
 }
 
@@ -2195,6 +2524,7 @@ netwasm_reference_t allocate(netwasm_address_t size, u32 type_id)
     }
 #endif
     if (run_index != 0) {
+        nc_gc_lock();
         NetWasmAllocationRun *run = &collector_allocation_runs[run_index - 1];
         uintptr_t object = (uintptr_t)run->cursor;
         uintptr_t next = object + entry->allocation_slot;
@@ -2204,8 +2534,10 @@ netwasm_reference_t allocate(netwasm_address_t size, u32 type_id)
 #ifndef NETWASM_RUNTIME_PACK
             allocation_count++;
 #endif
+            nc_gc_unlock();
             return (netwasm_reference_t)object;
         }
+        nc_gc_unlock();
     }
 #else
     if (type_descriptors[type_id].has_finalizer) {
@@ -2237,11 +2569,14 @@ netwasm_reference_t allocate_object(netwasm_address_t size, u32 type_id, u32 con
             return allocate(size, type_id);
         }
 #endif
+        nc_gc_lock();
         uintptr_t object;
         if (allocate_from_run((size_t)size, contains_references != 0, &object)) {
             *(u32 *)object = type_id;
+            nc_gc_unlock();
             return (netwasm_reference_t)object;
         }
+        nc_gc_unlock();
     }
 #else
     (void)contains_references;
@@ -2316,6 +2651,10 @@ netwasm_reference_t boxed_value_clone(netwasm_reference_t source)
     if (source == 0) {
         __builtin_trap();
     }
+    uintptr_t prev_root = nc_saved_root;
+    nc_saved_root = source;
+    nc_gc_lock();
+    source = (netwasm_reference_t)nc_saved_root;
     type_id = *(const u32 *)(uintptr_t)source;
     if (type_id >= type_capacity) {
         __builtin_trap();
@@ -2327,7 +2666,10 @@ netwasm_reference_t boxed_value_clone(netwasm_reference_t source)
         __builtin_trap();
     }
     clone = allocate_registered(entry->size, type_id);
+    source = (netwasm_reference_t)nc_saved_root;
+    nc_saved_root = prev_root;
     if (clone == 0) {
+        nc_gc_unlock();
         return 0;
     }
     collector_move_value_range(
@@ -2336,6 +2678,7 @@ netwasm_reference_t boxed_value_clone(netwasm_reference_t source)
         (const void *)(uintptr_t)(source + entry->boxed_payload_offset),
         1,
         entry->value_size);
+    nc_gc_unlock();
     return clone;
 }
 
@@ -2395,9 +2738,11 @@ netwasm_reference_t allocate_finalizable(netwasm_address_t size, u32 type_id)
         !type_descriptors[type_id].has_finalizer) {
         __builtin_trap();
     }
+    nc_gc_lock();
     object = allocate_registered(size, type_id);
     allocation = (void *)(uintptr_t)object;
     if (allocation == NULL) {
+        nc_gc_unlock();
         return 0;
     }
     allocation_root = (uintptr_t)allocation;
@@ -2407,7 +2752,9 @@ netwasm_reference_t allocate_finalizable(netwasm_address_t size, u32 type_id)
         (void *)(uintptr_t)type_id,
         NULL,
         NULL);
+    object = (netwasm_reference_t)allocation_root;
     allocation_root = 0;
+    nc_gc_unlock();
     return object;
 #else
     object = allocate_registered(size, type_id);
@@ -2654,8 +3001,10 @@ netwasm_reference_t get_type_object(u32 semantic_type_id, u32 facade_type_id)
             NETWASM_OBJECT_REFERENCE_SIZE)) {
         __builtin_trap();
     }
+    nc_gc_lock();
     object = type_object_cache[semantic_type_id];
     if (object != 0) {
+        nc_gc_unlock();
         return object;
     }
     object = allocate(
@@ -2664,6 +3013,7 @@ netwasm_reference_t get_type_object(u32 semantic_type_id, u32 facade_type_id)
             NETWASM_OBJECT_REFERENCE_SIZE),
         facade_type_id);
     if (object == 0) {
+        nc_gc_unlock();
         return 0;
     }
     allocation_root = object;
@@ -2674,9 +3024,12 @@ netwasm_reference_t get_type_object(u32 semantic_type_id, u32 facade_type_id)
             (uintptr_t)object) == 0) {
         type_object_cache[semantic_type_id] = 0;
         allocation_root = 0;
+        nc_gc_unlock();
         __builtin_trap();
     }
+    object = (netwasm_reference_t)allocation_root;
     allocation_root = 0;
+    nc_gc_unlock();
     return object;
 }
 
@@ -2702,10 +3055,12 @@ static NETWASM_ALLOCATION_SLOW_PATH netwasm_reference_t allocate_inline_array_sl
     if (length == 0) {
         bytes += NETWASM_OBJECT_REFERENCE_SIZE;
     }
+    nc_gc_lock();
     type_data_kinds[type_id] = NETWASM_OBJECT_DATA_ARRAY;
     array = (netwasm_reference_t)(uintptr_t)collector_allocate_object(
         bytes, contains_references && length != 0);
     if (array == 0) {
+        nc_gc_unlock();
         return 0;
     }
     *(u32 *)(uintptr_t)array = type_id;
@@ -2720,6 +3075,7 @@ static NETWASM_ALLOCATION_SLOW_PATH netwasm_reference_t allocate_inline_array_sl
     allocation_root = array;
     track((void *)(uintptr_t)array);
     allocation_root = 0;
+    nc_gc_unlock();
     return array;
 }
 
@@ -2738,6 +3094,7 @@ static inline netwasm_reference_t allocate_inline_array(
     if ((element_size == 0 || length <= room / element_size) && !allocation_hooks_active()) {
         size_t bytes = NETWASM_ARRAY_INLINE_DATA_OFFSET + (size_t)length * element_size +
             (length == 0 ? NETWASM_OBJECT_REFERENCE_SIZE : 0);
+        nc_gc_lock();
         uintptr_t array;
         if (allocate_from_run(bytes, contains_references && length != 0, &array)) {
             type_data_kinds[type_id] = NETWASM_OBJECT_DATA_ARRAY;
@@ -2746,8 +3103,10 @@ static inline netwasm_reference_t allocate_inline_array(
             *(netwasm_reference_t *)(array + NETWASM_ARRAY_DATA_POINTER_OFFSET) =
                 (netwasm_reference_t)(array + NETWASM_ARRAY_INLINE_DATA_OFFSET);
             *(u32 *)(array + NETWASM_ARRAY_ELEMENT_TYPE_ID_OFFSET) = element_type_id;
+            nc_gc_unlock();
             return (netwasm_reference_t)array;
         }
+        nc_gc_unlock();
     }
 #endif
     return allocate_inline_array_slow(type_id, element_type_id, length, element_size,
@@ -2848,9 +3207,11 @@ netwasm_reference_t allocate_uninitialized_value_array(
     if (length == 0) {
         bytes += NETWASM_OBJECT_REFERENCE_SIZE;
     }
+    nc_gc_lock();
     type_data_kinds[type_id] = NETWASM_OBJECT_DATA_ARRAY;
     array = (netwasm_reference_t)(uintptr_t)collector_allocate_uninitialized_object(bytes);
     if (array == 0) {
+        nc_gc_unlock();
         return 0;
     }
     *(u32 *)(uintptr_t)array = type_id;
@@ -2865,6 +3226,7 @@ netwasm_reference_t allocate_uninitialized_value_array(
     allocation_root = array;
     track((void *)(uintptr_t)array);
     allocation_root = 0;
+    nc_gc_unlock();
     return array;
 }
 #endif
@@ -2936,11 +3298,13 @@ netwasm_reference_t allocate_rectangular_array(
         if (total == 0) {
             bytes += NETWASM_OBJECT_REFERENCE_SIZE;
         }
+        nc_gc_lock();
         type_data_kinds[type_id] = NETWASM_OBJECT_DATA_ARRAY;
         array = (netwasm_reference_t)(uintptr_t)collector_allocate_object(bytes,
             total != 0 &&
                 (elements_are_references != 0 || element->value_contains_references));
         if (array == 0) {
+            nc_gc_unlock();
             return 0;
         }
         *(u32 *)(uintptr_t)array = type_id;
@@ -2966,6 +3330,7 @@ netwasm_reference_t allocate_rectangular_array(
         allocation_root = array;
         track((void *)(uintptr_t)array);
         allocation_root = 0;
+        nc_gc_unlock();
         return array;
     }
 }
@@ -3113,13 +3478,18 @@ netwasm_reference_t array_get_value(netwasm_reference_t array, u32 index,
         element_type_id = nullable_underlying_type_id;
         element = &type_descriptors[element_type_id];
     }
-    allocation_root = array;
+    uintptr_t prev_root = nc_saved_root;
+    nc_saved_root = array;
+    nc_gc_lock();
     collect_for_allocation_test();
     boxed = (netwasm_reference_t)(uintptr_t)allocate_typed(element->size, element);
+    array = (netwasm_reference_t)nc_saved_root;
+    nc_saved_root = prev_root;
     if (boxed == 0) {
-        allocation_root = 0;
+        nc_gc_unlock();
         return (netwasm_reference_t)1;
     }
+    data = *(netwasm_reference_t *)(uintptr_t)(array + NETWASM_ARRAY_DATA_POINTER_OFFSET);
     *(u32 *)(uintptr_t)boxed = element_type_id;
     allocation_root = boxed;
     collector_move_value_range(
@@ -3133,7 +3503,9 @@ netwasm_reference_t array_get_value(netwasm_reference_t array, u32 index,
 #endif
     track((void *)(uintptr_t)boxed);
     type_data_kinds[element_type_id] = NETWASM_OBJECT_DATA_FIELDS;
+    boxed = (netwasm_reference_t)allocation_root;
     allocation_root = 0;
+    nc_gc_unlock();
     return boxed;
 }
 
@@ -3465,6 +3837,10 @@ netwasm_reference_t array_clone(
     if (source == 0) {
         __builtin_trap();
     }
+    uintptr_t prev_root = nc_saved_root;
+    nc_saved_root = source;
+    nc_gc_lock();
+    source = (netwasm_reference_t)nc_saved_root;
     type_id = *(u32 *)(uintptr_t)source;
     if (type_id >= type_capacity ||
         type_data_kinds[type_id] != NETWASM_OBJECT_DATA_ARRAY) {
@@ -3508,6 +3884,9 @@ netwasm_reference_t array_clone(
             element_type_id,
             element->value_registered ? element->value_size : 0,
             element->value_registered ? 0 : 1);
+        source = (netwasm_reference_t)nc_saved_root;
+        shape = (u32 *)(uintptr_t)*(netwasm_reference_t *)(uintptr_t)(
+            source + NETWASM_RECTANGULAR_ARRAY_SHAPE_POINTER_OFFSET);
         if (clone != 0 && (rank_flags & 0x80000000u) != 0) {
             /* Each array carries its shape inline, room for lower bounds included. */
             memcpy((u32 *)(uintptr_t)*(netwasm_reference_t *)(uintptr_t)(
@@ -3523,14 +3902,18 @@ netwasm_reference_t array_clone(
                 element_type_id,
                 element->value_size)
             : allocate_reference_array(length, type_id, element_type_id);
+        source = (netwasm_reference_t)nc_saved_root;
     } else {
         __builtin_trap();
     }
 
+    nc_saved_root = prev_root;
     if (clone == 0) {
+        nc_gc_unlock();
         return 0;
     }
     if (length == 0) {
+        nc_gc_unlock();
         return clone;
     }
     source_data = *(netwasm_reference_t *)(uintptr_t)(
@@ -3557,6 +3940,7 @@ netwasm_reference_t array_clone(
             length,
             element->value_size);
     }
+    nc_gc_unlock();
     return clone;
 }
 
@@ -3627,9 +4011,11 @@ static NETWASM_ALLOCATION_SLOW_PATH netwasm_reference_t allocate_string_slow(
     }
 #endif
     byte_count = NETWASM_STRING_DATA_OFFSET + ((netwasm_address_t)length + 1) * sizeof(uint16_t);
+    nc_gc_lock();
     type_data_kinds[type_id] = NETWASM_OBJECT_DATA_STRING;
     string = (netwasm_reference_t)(uintptr_t)allocate_untraced(byte_count);
     if (string == 0) {
+        nc_gc_unlock();
         return 0;
     }
     *(u32 *)(uintptr_t)string = type_id;
@@ -3647,6 +4033,7 @@ static NETWASM_ALLOCATION_SLOW_PATH netwasm_reference_t allocate_string_slow(
 #endif
     track((void *)(uintptr_t)string);
     allocation_root = 0;
+    nc_gc_unlock();
     return string;
 }
 
@@ -3670,6 +4057,7 @@ netwasm_reference_t allocate_string(u32 value, u32 length, u32 type_id)
             return allocate_string_slow(value, length, type_id);
         }
 #endif
+        nc_gc_lock();
         uintptr_t string;
         if (allocate_from_run(
                 NETWASM_STRING_DATA_OFFSET + ((size_t)length + 1) * sizeof(uint16_t), false, &string)) {
@@ -3683,8 +4071,10 @@ netwasm_reference_t allocate_string(u32 value, u32 length, u32 type_id)
                 }
             }
             characters[length] = 0;
+            nc_gc_unlock();
             return (netwasm_reference_t)string;
         }
+        nc_gc_unlock();
     }
 #endif
     return allocate_string_slow(value, length, type_id);
@@ -3699,33 +4089,45 @@ netwasm_reference_t object_clone(netwasm_reference_t source)
     if (source == 0) {
         __builtin_trap();
     }
+    uintptr_t prev_root = nc_saved_root;
+    nc_saved_root = source;
+    nc_gc_lock();
+    source = (netwasm_reference_t)nc_saved_root;
     u32 type_id = *(const u32 *)(uintptr_t)source;
     if (type_id >= type_capacity || !type_descriptors[type_id].registered) {
         __builtin_trap();
     }
     if (type_data_kinds[type_id] == NETWASM_OBJECT_DATA_ARRAY) {
+        nc_saved_root = prev_root;
+        nc_gc_unlock();
         return array_clone(source, 0, UINT32_MAX);
     }
     if (type_data_kinds[type_id] == NETWASM_OBJECT_DATA_STRING) {
         u32 length = *(const u32 *)(uintptr_t)(source + NETWASM_STRING_LENGTH_OFFSET);
         netwasm_reference_t clone = allocate_string(0, length, type_id);
+        source = (netwasm_reference_t)nc_saved_root;
+        nc_saved_root = prev_root;
         if (clone != 0) {
             memcpy((void *)(uintptr_t)(clone + NETWASM_STRING_DATA_OFFSET),
                 (const void *)(uintptr_t)(source + NETWASM_STRING_DATA_OFFSET),
                 (size_t)length * sizeof(uint16_t));
         }
+        nc_gc_unlock();
         return clone;
     }
     TypeDescriptor *entry = &type_descriptors[type_id];
     netwasm_reference_t clone = entry->has_finalizer
         ? allocate_finalizable(entry->size, type_id)
         : allocate_registered(entry->size, type_id);
+    source = (netwasm_reference_t)nc_saved_root;
+    nc_saved_root = prev_root;
     if (clone != 0) {
         collector_move_value_range(clone,
             (void *)(uintptr_t)clone,
             (const void *)(uintptr_t)source,
             1, entry->size);
     }
+    nc_gc_unlock();
     return clone;
 }
 #endif
@@ -3744,14 +4146,18 @@ void suppress_finalize(netwasm_reference_t object)
     if (type_id < type_capacity && type_descriptors[type_id].registered && !type_descriptors[type_id].has_finalizer) {
         return;
     }
-    allocation_root = object;
+    uintptr_t prev_root = nc_saved_root;
+    nc_saved_root = object;
+    nc_gc_lock();
+    object = (netwasm_reference_t)nc_saved_root;
     collector_register_finalizer(
         (void *)(uintptr_t)object,
         NULL,
         NULL,
         NULL,
         NULL);
-    allocation_root = 0;
+    nc_saved_root = prev_root;
+    nc_gc_unlock();
 #endif
 }
 
@@ -3768,14 +4174,18 @@ void reregister_for_finalize(netwasm_reference_t object)
         !type_descriptors[type_id].has_finalizer) {
         __builtin_trap();
     }
-    allocation_root = object;
+    uintptr_t prev_root = nc_saved_root;
+    nc_saved_root = object;
+    nc_gc_lock();
+    object = (netwasm_reference_t)nc_saved_root;
     collector_register_finalizer(
         (void *)(uintptr_t)object,
         managed_finalizer,
         (void *)(uintptr_t)type_id,
         NULL,
         NULL);
-    allocation_root = 0;
+    nc_saved_root = prev_root;
+    nc_gc_unlock();
 #else
     (void)type_id;
 #endif
@@ -3928,24 +4338,40 @@ NETWASM_EXPORT("weak_handle_new") u32 weak_handle_new(
     netwasm_reference_t target,
     u32 track_resurrection)
 {
-    return weak_handle_table_create(&weak_handle_table, target, track_resurrection != 0);
+    uintptr_t prev_root = nc_saved_root;
+    nc_saved_root = target;
+    nc_gc_lock();
+    u32 h = weak_handle_table_create(&weak_handle_table, (netwasm_reference_t)nc_saved_root, track_resurrection != 0);
+    nc_saved_root = prev_root;
+    nc_gc_unlock();
+    return h;
 }
 
 NETWASM_EXPORT("weak_handle_get") netwasm_reference_t weak_handle_get(u32 handle)
 {
-    return weak_handle_table_get(&weak_handle_table, handle);
+    nc_gc_lock();
+    netwasm_reference_t r = weak_handle_table_get(&weak_handle_table, handle);
+    nc_gc_unlock();
+    return r;
 }
 
 NETWASM_EXPORT("weak_handle_set") void weak_handle_set(
     u32 handle,
     netwasm_reference_t target)
 {
-    weak_handle_table_set(&weak_handle_table, handle, target);
+    uintptr_t prev_root = nc_saved_root;
+    nc_saved_root = target;
+    nc_gc_lock();
+    weak_handle_table_set(&weak_handle_table, handle, (netwasm_reference_t)nc_saved_root);
+    nc_saved_root = prev_root;
+    nc_gc_unlock();
 }
 
 NETWASM_EXPORT("weak_handle_release") void weak_handle_release(u32 handle)
 {
+    nc_gc_lock();
     weak_handle_table_release(&weak_handle_table, handle);
+    nc_gc_unlock();
 }
 
 static NetWasmGcHandleTable gc_handle_table;
@@ -3954,35 +4380,54 @@ NETWASM_EXPORT("gc_handle_new") u32 gc_handle_new(
     netwasm_reference_t target,
     u32 kind)
 {
-    return gc_handle_table_create(&gc_handle_table, target, kind);
+    uintptr_t prev_root = nc_saved_root;
+    nc_saved_root = target;
+    nc_gc_lock();
+    u32 h = gc_handle_table_create(&gc_handle_table, (netwasm_reference_t)nc_saved_root, kind);
+    nc_saved_root = prev_root;
+    nc_gc_unlock();
+    return h;
 }
 
 NETWASM_EXPORT("gc_handle_get") netwasm_reference_t gc_handle_get(u32 handle)
 {
-    return gc_handle_table_get(&gc_handle_table, handle);
+    nc_gc_lock();
+    netwasm_reference_t r = gc_handle_table_get(&gc_handle_table, handle);
+    nc_gc_unlock();
+    return r;
 }
 
 NETWASM_EXPORT("gc_handle_set") void gc_handle_set(
     u32 handle,
     netwasm_reference_t target)
 {
-    gc_handle_table_set(&gc_handle_table, handle, target);
+    uintptr_t prev_root = nc_saved_root;
+    nc_saved_root = target;
+    nc_gc_lock();
+    gc_handle_table_set(&gc_handle_table, handle, (netwasm_reference_t)nc_saved_root);
+    nc_saved_root = prev_root;
+    nc_gc_unlock();
 }
 
 NETWASM_EXPORT("gc_handle_release") void gc_handle_release(u32 handle)
 {
+    nc_gc_lock();
     gc_handle_table_release(&gc_handle_table, handle);
+    nc_gc_unlock();
 }
 NETWASM_EXPORT("gc_handle_address") netwasm_address_t gc_handle_address(u32 handle)
 {
+    nc_gc_lock();
     netwasm_reference_t target = gc_handle_table_get(&gc_handle_table, handle);
-    return object_data_address_resolve(
+    netwasm_address_t addr = object_data_address_resolve(
         target,
         type_capacity,
         type_data_kinds,
         NETWASM_OBJECT_HEADER_SIZE,
         NETWASM_STRING_DATA_OFFSET,
         NETWASM_ARRAY_DATA_POINTER_OFFSET);
+    nc_gc_unlock();
+    return addr;
 }
 
 /* Marshal.IsPinnable: whether the object's fields or elements hold references,
@@ -4008,15 +4453,23 @@ NETWASM_EXPORT("gc_metric_is_supported") u32 gc_metric_is_supported(u32 metric)
 
 NETWASM_EXPORT("object_identity_hash") u32 object_identity_hash(netwasm_reference_t object)
 {
-    return collector_identity_hash(object);
+    uintptr_t prev_root = nc_saved_root;
+    nc_saved_root = object;
+    nc_gc_lock();
+    u32 h = collector_identity_hash((netwasm_reference_t)nc_saved_root);
+    nc_saved_root = prev_root;
+    nc_gc_unlock();
+    return h;
 }
 
 NETWASM_FINALIZATION_EXPORT("gc_wait_for_pending_finalizers")
 void gc_wait_for_pending_finalizers(void)
 {
+    nc_gc_lock();
     while (collector_has_pending_finalizers()) {
         collector_invoke_finalizers();
     }
+    nc_gc_unlock();
 }
 
 void netcrane_init_array(netwasm_reference_t array, netwasm_address_t rva_data)

@@ -98,9 +98,12 @@ build_collector() {
             ;;
     esac
 
-    local cflags=(-std=c11 $OPT -fno-omit-frame-pointer -I"$netwasm_dir" -I"$gc_dir" -I"$native_dir" "${defines[@]}")
+    local cflags=(-std=c11 $OPT -fno-omit-frame-pointer -ffunction-sections -fdata-sections -ftrivial-auto-var-init=zero -I"$netwasm_dir" -I"$gc_dir" -I"$native_dir" "${defines[@]}")
     if [ "$is_windows" -eq 0 ]; then
-        cflags+=(-fPIC)
+        cflags+=(-fPIC -fstack-protector-strong)
+        if [ "$(uname -s 2>/dev/null || echo unknown)" = "Linux" ]; then
+            cflags+=(-fstack-clash-protection -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3)
+        fi
     fi
 
     local rt_objs=()

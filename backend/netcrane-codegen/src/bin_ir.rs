@@ -70,6 +70,7 @@ impl<'a> Cursor<'a> {
             4 => Ok(NcirType::F32),
             5 => Ok(NcirType::F64),
             6 => Ok(NcirType::Ptr),
+            7 => Ok(NcirType::V128),
             other => Err(format!("invalid NcirType byte {other}")),
         }
     }
@@ -153,9 +154,10 @@ pub fn parse_binary(bytes: &[u8]) -> Result<NcirModule, String> {
         return Err("invalid NCIR binary magic".into());
     }
     let version = c.read_u8()?;
-    if version != 1 {
+    if version != 1 && version != 2 {
         return Err(format!("unsupported NCIR binary version {version}"));
     }
+    let has_mem_flags = version >= 2;
     let pointer_size = c.read_u8()?;
     let opt_level = match c.read_u8()? {
         0 => "none".to_string(),
@@ -258,17 +260,17 @@ pub fn parse_binary(bytes: &[u8]) -> Result<NcirModule, String> {
                     5 => NcirInst::StackAddr { dst: c.read_u32()?, slot: c.read_u32()?, offset: c.read_i32()? },
                     6 => NcirInst::GlobalAddr { dst: c.read_u32()?, name: lookup_str(&strings, c.read_u32()?)? },
                     7 => NcirInst::FuncAddr { dst: c.read_u32()?, name: lookup_str(&strings, c.read_u32()?)? },
-                    8 => NcirInst::Load { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    9 => NcirInst::SLoad8 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    10 => NcirInst::ULoad8 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    11 => NcirInst::SLoad16 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    12 => NcirInst::ULoad16 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    13 => NcirInst::SLoad32 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    14 => NcirInst::ULoad32 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    15 => NcirInst::Store { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    16 => NcirInst::Store8 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    17 => NcirInst::Store16 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()? },
-                    18 => NcirInst::Store32 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()? },
+                    8 => NcirInst::Load { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    9 => NcirInst::SLoad8 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    10 => NcirInst::ULoad8 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    11 => NcirInst::SLoad16 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    12 => NcirInst::ULoad16 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    13 => NcirInst::SLoad32 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    14 => NcirInst::ULoad32 { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    15 => NcirInst::Store { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    16 => NcirInst::Store8 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    17 => NcirInst::Store16 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
+                    18 => NcirInst::Store32 { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: if has_mem_flags { c.read_u8()? } else { 0 } },
                     19 => NcirInst::IAdd { dst: c.read_u32()?, a: c.read_u32()?, b: c.read_u32()? },
                     20 => NcirInst::ISub { dst: c.read_u32()?, a: c.read_u32()?, b: c.read_u32()? },
                     21 => NcirInst::IMul { dst: c.read_u32()?, a: c.read_u32()?, b: c.read_u32()? },
@@ -362,6 +364,35 @@ pub fn parse_binary(bytes: &[u8]) -> Result<NcirModule, String> {
                         NcirInst::Return { val }
                     }
                     81 => NcirInst::Trap { code: c.read_u8()? },
+                    82 => NcirInst::AtomicRmw { dst: c.read_u32()?, atomic_op: c.read_u8()?, ty: c.read_type()?, addr: c.read_u32()?, val: c.read_u32()? },
+                    83 => NcirInst::AtomicCas { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, expected: c.read_u32()?, replacement: c.read_u32()? },
+                    84 => NcirInst::Fence,
+                    85 => NcirInst::AtomicLoad { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()? },
+                    86 => NcirInst::AtomicStore { val: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()? },
+                    87 => NcirInst::VLoad { dst: c.read_u32()?, lane: c.read_u8()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: c.read_u8()? },
+                    88 => NcirInst::VStore { val: c.read_u32()?, addr: c.read_u32()?, offset: c.read_i32()?, flags: c.read_u8()? },
+                    89 => NcirInst::VSplat { dst: c.read_u32()?, lane: c.read_u8()?, src: c.read_u32()? },
+                    90 => NcirInst::VAdd { dst: c.read_u32()?, lane: c.read_u8()?, a: c.read_u32()?, b: c.read_u32()? },
+                    91 => NcirInst::VSub { dst: c.read_u32()?, lane: c.read_u8()?, a: c.read_u32()?, b: c.read_u32()? },
+                    92 => NcirInst::VMul { dst: c.read_u32()?, lane: c.read_u8()?, a: c.read_u32()?, b: c.read_u32()? },
+                    93 => NcirInst::VDiv { dst: c.read_u32()?, lane: c.read_u8()?, a: c.read_u32()?, b: c.read_u32()? },
+                    94 => NcirInst::VNeg { dst: c.read_u32()?, lane: c.read_u8()?, a: c.read_u32()? },
+                    95 => NcirInst::VAbs { dst: c.read_u32()?, lane: c.read_u8()?, a: c.read_u32()? },
+                    96 => NcirInst::VSqrt { dst: c.read_u32()?, lane: c.read_u8()?, a: c.read_u32()? },
+                    97 => NcirInst::VBand { dst: c.read_u32()?, a: c.read_u32()?, b: c.read_u32()? },
+                    98 => NcirInst::VBor { dst: c.read_u32()?, a: c.read_u32()?, b: c.read_u32()? },
+                    99 => NcirInst::VBxor { dst: c.read_u32()?, a: c.read_u32()?, b: c.read_u32()? },
+                    100 => NcirInst::VBnot { dst: c.read_u32()?, a: c.read_u32()? },
+                    101 => NcirInst::VMin { dst: c.read_u32()?, lane: c.read_u8()?, signed: c.read_u8()?, a: c.read_u32()?, b: c.read_u32()? },
+                    102 => NcirInst::VMax { dst: c.read_u32()?, lane: c.read_u8()?, signed: c.read_u8()?, a: c.read_u32()?, b: c.read_u32()? },
+                    103 => NcirInst::VCmp { dst: c.read_u32()?, lane: c.read_u8()?, cc: c.read_u8()?, a: c.read_u32()?, b: c.read_u32()? },
+                    104 => NcirInst::VBitselect { dst: c.read_u32()?, cond: c.read_u32()?, a: c.read_u32()?, b: c.read_u32()? },
+                    105 => NcirInst::VExtractLane { dst: c.read_u32()?, lane: c.read_u8()?, vec: c.read_u32()?, idx: c.read_u8()? },
+                    106 => NcirInst::VInsertLane { dst: c.read_u32()?, lane: c.read_u8()?, vec: c.read_u32()?, val: c.read_u32()?, idx: c.read_u8()? },
+                    107 => NcirInst::VBitmask { dst: c.read_u32()?, lane: c.read_u8()?, vec: c.read_u32()? },
+                    108 => NcirInst::VAllTrue { dst: c.read_u32()?, lane: c.read_u8()?, vec: c.read_u32()? },
+                    109 => NcirInst::VAnyTrue { dst: c.read_u32()?, vec: c.read_u32()? },
+                    110 => NcirInst::VBitcast { dst: c.read_u32()?, lane: c.read_u8()?, src: c.read_u32()? },
                     other => return Err(format!("invalid NCIR binary opcode {other}")),
                 };
                 insts.push(inst);

@@ -213,7 +213,7 @@ public class FrontendUnitTests
         uint sa = fn.StackAddr(slot);
         fn.Store32(p, sa);
         uint g = fn.GlobalAddr("ext_global");
-        uint gv = fn.Load(NcirType.Ptr, g);
+        uint gv = fn.Load(NcirType.Ptr, g, 0, NcirMemFlags.RodataTable);
         uint r = fn.Call("ext_helper", true, gv, p)!.Value;
         uint fa = fn.FuncAddr("test_entry");
         uint sum = fn.BinOp("i_add", r, fa);
@@ -235,7 +235,7 @@ public class FrontendUnitTests
             {
                 Assert.Equal(5, fs.Read(header, 0, 5));
             }
-            Assert.Equal(new byte[] { (byte)'N', (byte)'C', (byte)'I', (byte)'R', 1 }, header);
+            Assert.Equal(new byte[] { (byte)'N', (byte)'C', (byte)'I', (byte)'R', 2 }, header);
 
             string codegen = CodegenBinaryPath();
             var targets = new (string Triple, byte[] Magic)[]
@@ -351,6 +351,41 @@ public class FrontendUnitTests
         var sizeOfSpan = FindStatic("System.Runtime.CompilerServices.Unsafe", "SizeOf", new[] { spanInt });
         Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, sizeOfSpan, out long szSpan));
         Assert.Equal(16, szSpan);
+
+        // Wave 1: SR.UsingResourceKeys() folds to 0 and SR.* getters fold directly to string literals
+        var srUsingKeys = FindStatic("System.SR", "UsingResourceKeys");
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, srUsingKeys, out long usingKeys));
+        Assert.Equal(0, usingKeys);
+
+        var srNullRef = FindStatic("System.SR", "get_Arg_NullReferenceException");
+        Assert.True(CompileTimeConstants.TryEvalConstantStringCall(u, layout, GcKind.NetWasm, srNullRef, out string nullRefMsg));
+        Assert.False(string.IsNullOrEmpty(nullRefMsg));
+    }
+
+    internal static int MinimalPureEntry() => 42;
+
+    [Fact]
+    public void Reachability_MinimalEntryPoint_OmitsUnneededExceptionsAndRuntimeTypeObjects()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testTypeHandle = u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"];
+        var testType = u.GetDefinedType(u.EntryAssembly, testTypeHandle, Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(MinimalPureEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+
+        Assert.False(world.NeedsRuntimeTypeObjects);
+        Assert.True(world.ReachableMethods.Count <= 10, $"Expected <= 10 reachable methods for pure Main() => 42, got {world.ReachableMethods.Count}");
+        Assert.DoesNotContain(world.ReachableTypes, t => t.FullName == "System.NullReferenceException");
+        Assert.DoesNotContain(world.ReachableMethods, m => m.DeclaringType.FullName == "System.SR");
+
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+        ctx.EmitGlobalTablesAndStartup();
+        Assert.False(ctx.Module.DataObjects.ContainsKey(CompilationContext.StaticTypeObjectsSymbol));
     }
 
     [Fact]
@@ -369,8 +404,9 @@ public class FrontendUnitTests
         // 1. CFG constant-folding must eliminate the Vector.IsHardwareAccelerated dead branch
         Assert.DoesNotContain(world.ReachableMethods, m => m.Name == nameof(AnalysisRegressionFixture.DeadSimdFallback));
 
-        // 2. Closed-world trimming must keep reachable method count tight (~1,200 seeded runtime methods vs >15k untrimmed)
-        Assert.True(world.ReachableMethods.Count < 2000, $"Expected tightly trimmed closed world, got {world.ReachableMethods.Count} reachable methods");
+        // 2. Closed-world trimming + demand-driven exception seeding must keep reachable methods tiny
+        Assert.False(world.NeedsRuntimeTypeObjects);
+        Assert.True(world.ReachableMethods.Count < 150, $"Expected tightly trimmed closed world (<150 methods), got {world.ReachableMethods.Count} reachable methods");
 
         // 3. Interprocedural safepoint analysis must keep pure recursive TreeNode.CheckSum GC-free
         //    while marking allocating MakeTree and its caller Entry as MayGc.
@@ -383,5 +419,383 @@ public class FrontendUnitTests
         Assert.Contains(checkSum, ctx.NoGcMethods);
         Assert.DoesNotContain(makeTree, ctx.NoGcMethods);
         Assert.DoesNotContain(entry, ctx.NoGcMethods);
+    }
+
+    internal interface IPolyOp { int Eval(int x); }
+    internal sealed class AddOp : IPolyOp { public int Eval(int x) => x + 1; }
+    internal sealed class MulOp : IPolyOp { public int Eval(int x) => x * 2; }
+    internal sealed class SubOp : IPolyOp { public int Eval(int x) => x - 3; }
+    internal struct StructOp : IPolyOp { public int Bias; public int Eval(int x) => x + Bias; }
+
+    internal static int PolyEntry(int x)
+    {
+        IPolyOp[] ops = { new AddOp(), new MulOp(), new SubOp(), new StructOp { Bias = 7 } };
+        int sum = 0;
+        for (int i = 0; i < ops.Length; i++) sum += ops[i].Eval(x);
+        return sum;
+    }
+
+    [Fact]
+    public void VTableDispatch_PolymorphicInterfaceWithBoxedStruct_UsesIndexedVTableAndUnboxThunk()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(PolyEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        Assert.True(ctx.VTableSlotCount >= 1, "Expected >= 1 vtable slot for 4-impl polymorphic IPolyOp.Eval");
+        Assert.True(ctx.Module.DataObjects.ContainsKey(CompilationContext.VTableByTypeSymbol), "Expected nc_vtable_by_type data object");
+        Assert.Contains(ctx.Module.Functions, f => f.Name.StartsWith("nc_unbox_", StringComparison.Ordinal));
+        Assert.Contains(ctx.Module.Functions, f =>
+            f.Name.StartsWith("nc_vdisp_", StringComparison.Ordinal) &&
+            f.Blocks.Any(b => b.Insts.Any(ins => ins.Op == NcirOp.CallIndirect)));
+        Assert.Contains(ctx.Module.Functions, f =>
+            f.Name.StartsWith("nc_vdisp_", StringComparison.Ordinal) &&
+            f.Blocks.Any(b => b.Insts.Any(ins => ins.Op == NcirOp.Load && ins.Aux == (byte)NcirMemFlags.RodataTable)));
+    }
+
+    internal sealed class NonEscapingCounter
+    {
+        public int A;
+        public int B;
+        public NonEscapingCounter(int a, int b) { A = a; B = b; }
+        public int Sum() => A + B;
+    }
+
+    internal static int EscapeAnalysisEntry(int n)
+    {
+        int total = 0;
+        for (int i = 0; i < n; i++)
+        {
+            var c = new NonEscapingCounter(i, i + 1);
+            total += c.Sum();
+        }
+        return total;
+    }
+
+    internal static int SmallNewArrAndBarrierElisionEntry()
+    {
+        var arr = new string[4];
+        arr[0] = "hello";
+        arr[1] = null!;
+        return arr.Length;
+    }
+
+    internal static string StackTraceEntry()
+    {
+        try
+        {
+            ThrowInner();
+            return "";
+        }
+        catch (InvalidOperationException ex)
+        {
+            return ex.StackTrace ?? "";
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void ThrowInner() => throw new InvalidOperationException("boom");
+
+    [Fact]
+    public void EscapeAnalysis_StackAllocatesNonEscapingObjectsWithZeroHeapCalls()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(EscapeAnalysisEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasmGen).Analyze(entry);
+        Assert.False(world.NeedsStackTraces);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasmGen, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        Assert.True(ctx.StackAllocatedObjectCount >= 1, "Expected NonEscapingCounter to be stack-allocated by EscapeAnalyzer");
+        var entryFn = ctx.Module.Functions.Single(f => f.Name == entry.SymbolName);
+        Assert.DoesNotContain(entryFn.Blocks.SelectMany(b => b.Insts),
+            ins => ins.Op == NcirOp.Call && ins.Str is "allocate_object_fallback" or "allocate_object" or "root_frame_enter");
+        Assert.DoesNotContain(ctx.Module.DataObjects.Keys, k => k == CompilationContext.StackTraceTableSymbol);
+    }
+
+    [Fact]
+    public void SmallNewArrAndBarrierElision_UsesInlineBumpRunAndSkipsRedundantWriteBarriers()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(SmallNewArrAndBarrierElisionEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasmGen).Analyze(entry);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasmGen, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        var entryFn = ctx.Module.Functions.Single(f => f.Name == entry.SymbolName);
+        var allInsts = entryFn.Blocks.SelectMany(b => b.Insts).ToList();
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.GlobalAddr && ins.Str == "collector_allocation_runs");
+        // Storing immortal string literal & null into freshly allocated young array must elide ALL card-table barriers!
+        Assert.DoesNotContain(allInsts, ins => ins.Op == NcirOp.GlobalAddr && ins.Str == "netwasm_gc_card_directory");
+    }
+
+    [Fact]
+    public void PayForPlayStackTraces_EmitsSymbolTableAndFrameHooksOnlyWhenObserved()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(StackTraceEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+        Assert.True(world.NeedsStackTraces);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        Assert.True(ctx.StackTraceMethodCount >= 2);
+        Assert.True(ctx.Module.DataObjects.ContainsKey(CompilationContext.StackTraceTableSymbol));
+        Assert.True(ctx.Module.DataObjects.ContainsKey(CompilationContext.StackTraceCharsSymbol));
+        var throwInner = world.ReachableMethods.Single(m => m.Name == nameof(ThrowInner));
+        var throwFn = ctx.Module.Functions.Single(f => f.Name == throwInner.SymbolName);
+        Assert.Contains(throwFn.Blocks.SelectMany(b => b.Insts), ins => ins.Op == NcirOp.Call && ins.Str == "stack_trace_frame_enter");
+        var entryFn = ctx.Module.Functions.Single(f => f.Name == entry.SymbolName);
+        Assert.Contains(entryFn.Blocks.SelectMany(b => b.Insts), ins => ins.Op == NcirOp.Call && ins.Str == "stack_trace_frame_enter");
+        Assert.Contains(entryFn.Blocks.SelectMany(b => b.Insts), ins => ins.Op == NcirOp.Call && ins.Str == "stack_trace_frame_leave");
+    }
+
+    private static int _atomicCounter;
+    private static long _volatileVal;
+
+    internal static int HardwareAtomicsEntry()
+    {
+        int a = System.Threading.Interlocked.Increment(ref _atomicCounter);
+        int b = System.Threading.Interlocked.CompareExchange(ref _atomicCounter, 99, a);
+        System.Threading.Interlocked.MemoryBarrier();
+        System.Threading.Volatile.Write(ref _volatileVal, (long)b);
+        return (int)System.Threading.Volatile.Read(ref _volatileVal);
+    }
+
+    internal static int MultithreadedSafepointEntry()
+    {
+        int total = 0;
+        var t = new System.Threading.Thread(() =>
+        {
+            for (int i = 0; i < 10; i++)
+                System.Threading.Interlocked.Increment(ref total);
+        });
+        t.Start();
+        t.Join();
+        return total;
+    }
+
+    [Fact]
+    public void HardwareAtomics_EmitNativeAtomicNcirOps()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(HardwareAtomicsEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+        Assert.False(world.IsMultithreaded);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        var allInsts = ctx.Module.Functions.SelectMany(f => f.Blocks).SelectMany(b => b.Insts).ToList();
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.AtomicRmw);
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.AtomicCas);
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.Fence);
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.AtomicLoad);
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.AtomicStore);
+        // Single-threaded build emits ZERO STW safepoint polls
+        Assert.DoesNotContain(allInsts, ins => ins.Op == NcirOp.Call && ins.Str == "netcrane_gc_safepoint_slow");
+    }
+
+    [Fact]
+    public void MultithreadedBuild_EnablesSafepointPollsAndThreadStartBridge()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(MultithreadedSafepointEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasmGen).Analyze(entry);
+        Assert.True(world.IsMultithreaded);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasmGen, "speed");
+        Assert.False(ctx.HasInlineAllocationRuns);
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        var allInsts = ctx.Module.Functions.SelectMany(f => f.Blocks).SelectMany(b => b.Insts).ToList();
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.Call && ins.Str == "netcrane_gc_safepoint_slow");
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.Call && ins.Str == "netcrane_thread_start");
+        Assert.Contains(world.ReachableMethods, m => m.Name == "RunThreadByHandle");
+    }
+
+    private sealed class CanonAlpha { public string Tag = "A"; }
+    private sealed class CanonBeta { public string Tag = "B"; }
+    private sealed class CanonGamma { public string Tag = "G"; }
+
+    private class CanonBox<T>
+    {
+        private T _value;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public CanonBox(T v) { _value = v; }
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public T Get() => _value;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public void Set(T v) { _value = v; }
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public string TypeName() => typeof(T).Name;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public T[] MakeArr(int n) => new T[n];
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public bool IsMatch(object o) => o is T;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public CanonBox<T> CloneBox() => new CanonBox<T>(_value);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static T[] MakeArrStatic<T>(int n) => new T[n];
+
+    internal static int CanonicalGenericsEntry()
+    {
+        var a = new CanonBox<CanonAlpha>(new CanonAlpha());
+        var b = new CanonBox<CanonBeta>(new CanonBeta());
+        var g = new CanonBox<CanonGamma>(new CanonGamma());
+        var i = new CanonBox<int>(42);
+
+        a.Set(a.Get());
+        b.Set(b.Get());
+        g.Set(g.Get());
+        i.Set(i.Get());
+
+        int score = a.TypeName().Length + b.TypeName().Length + g.TypeName().Length + i.TypeName().Length;
+        score += a.MakeArr(2).Length + b.MakeArr(3).Length + g.MakeArr(4).Length + i.MakeArr(5).Length;
+        score += (a.IsMatch(a.Get()) ? 1 : 0) + (b.IsMatch(b.Get()) ? 1 : 0) + (g.IsMatch(g.Get()) ? 1 : 0);
+        score += a.CloneBox().MakeArr(1).Length + b.CloneBox().MakeArr(1).Length + g.CloneBox().MakeArr(1).Length;
+        score += MakeArrStatic<CanonAlpha>(2).Length + MakeArrStatic<CanonBeta>(3).Length + MakeArrStatic<CanonGamma>(4).Length;
+        return score;
+    }
+
+    [Fact]
+    public void CanonicalSharedGenerics_DeduplicatesRefInstantiationsAndEmitsDictionaries()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(CanonicalGenericsEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        Assert.True(ctx.CanonicalGenerics.DeduplicatedMethodCount >= 12,
+            $"Expected >= 12 deduplicated ref-generic methods, got {ctx.CanonicalGenerics.DeduplicatedMethodCount}");
+        Assert.True(ctx.CanonicalGenerics.HasTypeDictionaries);
+        Assert.True(ctx.Module.DataObjects.ContainsKey(CompilationContext.GenericDictByTypeSymbol));
+
+        // Context-free CanonBox<T>.Get/Set should share with ZERO dictionary overhead
+        var getGroup = ctx.CanonicalGenerics.Groups.Single(g => g.Representative.Name == "Get");
+        Assert.False(getGroup.NeedsDictionary);
+        Assert.Equal(3, getGroup.Members.Count);
+
+        // Dictionary-backed instance methods should use DictFromThis (no extra hidden param)
+        var typeNameGroup = ctx.CanonicalGenerics.Groups.Single(g => g.Representative.Name == "TypeName");
+        Assert.True(typeNameGroup.NeedsDictionary);
+        Assert.True(typeNameGroup.DictFromThis);
+
+        // Static generic method with new T[] should use explicit method dictionary parameter
+        var staticArrGroup = ctx.CanonicalGenerics.Groups.Single(g => g.Representative.Name == "MakeArrStatic");
+        Assert.True(staticArrGroup.NeedsDictionary);
+        Assert.False(staticArrGroup.DictFromThis);
+        Assert.Equal(3, staticArrGroup.Members.Count);
+
+        // Only ONE function body emitted for each shared canonical group
+        Assert.Single(ctx.Module.Functions, f => f.Name == getGroup.CanonicalSymbol);
+        Assert.Single(ctx.Module.Functions, f => f.Name == typeNameGroup.CanonicalSymbol);
+        Assert.Single(ctx.Module.Functions, f => f.Name == staticArrGroup.CanonicalSymbol);
+
+        // Value-type instantiation CanonBox<int>.Get must remain monomorphized (not in canonical group)
+        var intGet = world.ReachableMethods.Single(m => m.Name == "Get" &&
+            m.DeclaringType is DefinedTypeDesc dt && dt.TypeArgs.Length == 1 && dt.TypeArgs[0].Primitive == PrimitiveKind.Int32);
+        Assert.False(ctx.CanonicalGenerics.TryGetGroup(intGet, out _));
+        Assert.Contains(ctx.Module.Functions, f => f.Name == intGet.SymbolName);
+    }
+
+    internal static float Vector128SimdEntry(float[] a, float[] b, float scale)
+    {
+        if (!System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated)
+            return -1f;
+        var va = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref a[0]);
+        var vb = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref b[0]);
+        var vs = System.Runtime.Intrinsics.Vector128.Create(scale);
+        var vc = (va * vs) + vb;
+        var mask = System.Runtime.Intrinsics.Vector128.GreaterThan(vc, vb);
+        uint bits = System.Runtime.Intrinsics.Vector128.ExtractMostSignificantBits(mask);
+        return System.Runtime.Intrinsics.Vector128.Sum(vc) + bits;
+    }
+
+    [Fact]
+    public void HardwareSimdVector128_EmitsNativeCraneliftV128Ops()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(Vector128SimdEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        var entryFn = ctx.Module.Functions.Single(f => f.Name == entry.SymbolName);
+        var insts = entryFn.Blocks.SelectMany(b => b.Insts).ToList();
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VLoad);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VSplat);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VMul);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VAdd);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VCmp);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VBitmask);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VExtractLane);
     }
 }

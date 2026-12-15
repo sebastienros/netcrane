@@ -140,6 +140,10 @@ public static class InlineIntrinsics
             if (name == "Compare" && target.ParamTypes.Length == 2) return true;
         }
 
+        // 11. Hardware Cranelift v128 SIMD (Vector128 / Vector128<T>)
+        if (Vector128Intrinsics.CanHandle(target))
+            return true;
+
         return false;
     }
 
@@ -376,8 +380,8 @@ public static class InlineIntrinsics
                         fn.Store32(fn.Icon(NcirType.I32, 0), self, lenOff);
                         fn.Jump(bDone);
                         fn.SwitchToBlock(bNonNull);
-                        fn.Store(fn.Load(NcirType.Ptr, arr, TargetLayoutEngine.ArrayDataPointerOffset), self, refOff);
-                        fn.Store32(fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset), self, lenOff);
+                        fn.Store(fn.Load(NcirType.Ptr, arr, TargetLayoutEngine.ArrayDataPointerOffset, NcirMemFlags.ReadOnly), self, refOff);
+                        fn.Store32(fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset, NcirMemFlags.ReadOnly), self, lenOff);
                         fn.Jump(bDone);
                         fn.SwitchToBlock(bDone);
                     }
@@ -394,13 +398,13 @@ public static class InlineIntrinsics
             switch (name)
             {
                 case "get_Length":
-                    return fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset);
+                    return fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset, NcirMemFlags.ReadOnly);
                 case "GetRawStringData":
                     return fn.BinOp("i_add", str, fn.Icon(NcirType.Ptr, TargetLayoutEngine.StringDataOffset));
                 case "get_Chars":
                 {
                     uint idx = args[0];
-                    uint len = fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset);
+                    uint len = fn.Load(NcirType.I32, str, TargetLayoutEngine.StringLengthOffset, NcirMemFlags.ReadOnly);
                     var bOk = fn.CreateBlock();
                     var bOob = fn.CreateBlock();
                     fn.BrIf(fn.ICmp("ult", idx, len), bOk, bOob);
@@ -420,7 +424,7 @@ public static class InlineIntrinsics
         {
             uint arr = thisVal!.Value;
             if (emitNullCheckOnThis) EmitInlineNullCheck(ctx, fn, arr);
-            return fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset);
+            return fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset, NcirMemFlags.ReadOnly);
         }
 
         // 7. BitOperations
@@ -507,6 +511,12 @@ public static class InlineIntrinsics
             uint gt = fn.ICmp(unsigned ? "ugt" : "sgt", args[0], args[1]);
             uint lt = fn.ICmp(unsigned ? "ult" : "slt", args[0], args[1]);
             return fn.BinOp("i_sub", gt, lt);
+        }
+
+        // 11. Hardware Cranelift v128 SIMD (Vector128 / Vector128<T>)
+        if (Vector128Intrinsics.CanHandle(target))
+        {
+            return Vector128Intrinsics.Emit(ctx, fn, target, args, sretAddr);
         }
 
         throw new InvalidOperationException($"InlineIntrinsics mismatch for {target}");

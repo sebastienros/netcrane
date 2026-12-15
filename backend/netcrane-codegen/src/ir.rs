@@ -31,6 +31,7 @@ pub enum NcirType {
     F32,
     F64,
     Ptr,
+    V128,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,18 +122,18 @@ pub enum NcirInst {
     GlobalAddr { dst: u32, name: String },
     FuncAddr { dst: u32, name: String },
 
-    // Memory loads & stores
-    Load { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    SLoad8 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    ULoad8 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    SLoad16 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    ULoad16 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    SLoad32 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    ULoad32 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32 },
-    Store { val: u32, addr: u32, #[serde(default)] offset: i32 },
-    Store8 { val: u32, addr: u32, #[serde(default)] offset: i32 },
-    Store16 { val: u32, addr: u32, #[serde(default)] offset: i32 },
-    Store32 { val: u32, addr: u32, #[serde(default)] offset: i32 },
+    // Memory loads & stores (flags: bit 0 = readonly, bit 1 = notrap, bit 2 = can_move)
+    Load { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    SLoad8 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    ULoad8 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    SLoad16 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    ULoad16 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    SLoad32 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    ULoad32 { dst: u32, ty: NcirType, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    Store { val: u32, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    Store8 { val: u32, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    Store16 { val: u32, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    Store32 { val: u32, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
 
     // Integer arithmetic & bitwise
     IAdd { dst: u32, a: u32, b: u32 },
@@ -215,6 +216,39 @@ pub enum NcirInst {
     // Bulk memory ops
     MemCopy { dst_addr: u32, src_addr: u32, len: u32 },
     MemSet { dst_addr: u32, val_byte: u32, len: u32 },
+
+    // Hardware atomics & memory ordering (atomic_op: 0=add, 1=sub, 2=xchg, 3=and, 4=or, 5=xor)
+    AtomicRmw { dst: u32, atomic_op: u8, ty: NcirType, addr: u32, val: u32 },
+    AtomicCas { dst: u32, ty: NcirType, addr: u32, expected: u32, replacement: u32 },
+    Fence,
+    AtomicLoad { dst: u32, ty: NcirType, addr: u32 },
+    AtomicStore { val: u32, ty: NcirType, addr: u32 },
+
+    // 128-bit SIMD (lane: 0=i8x16, 1=i16x8, 2=i32x4, 3=i64x2, 4=f32x4, 5=f64x2)
+    VLoad { dst: u32, lane: u8, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    VStore { val: u32, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    VSplat { dst: u32, lane: u8, src: u32 },
+    VAdd { dst: u32, lane: u8, a: u32, b: u32 },
+    VSub { dst: u32, lane: u8, a: u32, b: u32 },
+    VMul { dst: u32, lane: u8, a: u32, b: u32 },
+    VDiv { dst: u32, lane: u8, a: u32, b: u32 },
+    VNeg { dst: u32, lane: u8, a: u32 },
+    VAbs { dst: u32, lane: u8, a: u32 },
+    VSqrt { dst: u32, lane: u8, a: u32 },
+    VBand { dst: u32, a: u32, b: u32 },
+    VBor { dst: u32, a: u32, b: u32 },
+    VBxor { dst: u32, a: u32, b: u32 },
+    VBnot { dst: u32, a: u32 },
+    VMin { dst: u32, lane: u8, signed: u8, a: u32, b: u32 },
+    VMax { dst: u32, lane: u8, signed: u8, a: u32, b: u32 },
+    VCmp { dst: u32, lane: u8, cc: u8, a: u32, b: u32 },
+    VBitselect { dst: u32, cond: u32, a: u32, b: u32 },
+    VExtractLane { dst: u32, lane: u8, vec: u32, idx: u8 },
+    VInsertLane { dst: u32, lane: u8, vec: u32, val: u32, idx: u8 },
+    VBitmask { dst: u32, lane: u8, vec: u32 },
+    VAllTrue { dst: u32, lane: u8, vec: u32 },
+    VAnyTrue { dst: u32, vec: u32 },
+    VBitcast { dst: u32, lane: u8, src: u32 },
 
     // Terminators
     Jump { target: u32 },

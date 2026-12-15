@@ -34,6 +34,7 @@ string? emitNcir = null;
 string opt = "speed";
 GcKind gc = GcKind.NetWasm;
 bool verbose = false;
+bool keepSymbols = false;
 var extraDlls = new List<string>();
 
 while (idx < args.Length)
@@ -68,6 +69,8 @@ while (idx < args.Length)
             extraDlls.Add(args[++idx]); break;
         case "-v": case "--verbose":
             verbose = true; break;
+        case "--keep-symbols":
+            keepSymbols = true; break;
         default:
             if (args[idx].StartsWith('-'))
                 throw new ArgumentException($"Unknown flag: {args[idx]}");
@@ -162,7 +165,8 @@ try
         OptLevel = opt,
         EmitClifPath = emitClif,
         EmitNcirPath = emitNcir,
-        Verbose = verbose
+        Verbose = verbose,
+        KeepSymbols = keepSymbols
     };
     opts.ExtraAssemblies.AddRange(extraDlls);
 
@@ -236,6 +240,7 @@ static void PrintHelp()
           --codegen <path>                        Path to netcrane-codegen binary
           --runtime-root <dir>                    Path to prebuilt runtime/GC archives
           -r, --reference <dll>                   Additional managed assembly
+          --keep-symbols                          Keep symbol table (do not strip output binary)
           -v, --verbose                           Verbose build stats
           -V, --version                           Print compiler version
         """);

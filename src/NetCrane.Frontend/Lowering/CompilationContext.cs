@@ -27,23 +27,41 @@ public sealed class CompilationContext
     public NcirModule Module { get; }
     public GcKind Gc { get; }
     public bool EmitWriteBarriers => Gc == GcKind.NetWasmGen;
-    public bool HasInlineAllocationRuns => Gc is GcKind.NetWasm or GcKind.NetWasmGen or GcKind.Compact;
+    public bool HasInlineAllocationRuns => !World.IsMultithreaded && Gc is GcKind.NetWasm or GcKind.NetWasmGen or GcKind.Compact;
     /// <summary>Memoized safepoint-free IL inliner depth: -1 = not inlinable, 0..3 = required nesting depth.</summary>
     public Dictionary<MethodDesc, int> InlineDepthCache { get; } = new();
+    /// <summary>Memoized non-escaping parameter analysis cache for EscapeAnalyzer.</summary>
+    public Dictionary<(MethodDesc Method, int ArgIndex), bool> NonEscapingParamCache { get; } = new();
     /// <summary>Closed-world methods proven never to trigger GC on any returning path.</summary>
     public HashSet<MethodDesc> NoGcMethods { get; }
+    /// <summary>Count of stack-allocated objects lowered by EscapeAnalyzer across this compilation.</summary>
+    public int StackAllocatedObjectCount { get; set; }
+    /// <summary>Canonical shared generics plan (__Canon) merging reference-type generic instantiations.</summary>
+    public CanonicalGenericsPlan CanonicalGenerics { get; }
 
     private readonly Dictionary<string, string> _stringSymbols = new(StringComparer.Ordinal);
     private readonly Dictionary<FieldDesc, string> _staticFieldSymbols = new();
     private readonly Dictionary<DefinedTypeDesc, string> _cctorGuardSymbols = new();
     private readonly Dictionary<MethodDesc, string> _dispatchStubSymbols = new();
+    private readonly Dictionary<MethodDesc, int> _vtableSlots = new();
+    private readonly List<MethodDesc> _vtableSlotMethods = new();
+    private readonly Dictionary<MethodDesc, string> _unboxThunkSymbols = new();
     private readonly Dictionary<MethodDesc, string> _delegateTrampolineSymbols = new();
     private readonly Dictionary<string, string> _coldThrowHelpers = new(StringComparer.Ordinal);
     private readonly HashSet<string> _emittedStaticFieldData = new(StringComparer.Ordinal);
+    private readonly Dictionary<MethodDesc, int> _stackTraceMethodIds = new();
+    private readonly List<(int Id, string DisplayName)> _stackTraceEntries = new();
+
+    public int VTableSlotCount => _vtableSlotMethods.Count;
+    public int StackTraceMethodCount => _stackTraceEntries.Count;
 
     public const string TypeTableSymbol = "nc_runtime_type_table";
     public const string StaticTypeObjectsSymbol = "nc_static_type_objects";
     public const string DelegateTableSymbol = "nc_delegate_trampolines";
+    public const string VTableByTypeSymbol = "nc_vtable_by_type";
+    public const string GenericDictByTypeSymbol = "nc_generic_dict_by_type";
+    public const string StackTraceCharsSymbol = "nc_stack_trace_chars";
+    public const string StackTraceTableSymbol = "nc_stack_trace_table";
     public const string PreallocatedOomSymbol = "nc_preallocated_oom";
 
     public static string SetjmpSymbolName =>
@@ -69,6 +87,20 @@ public sealed class CompilationContext
 
         DeclareRuntimeExterns();
         NoGcMethods = SafepointAnalyzer.ComputeNoGcMethods(this);
+        CanonicalGenerics = CanonicalGenericsPass.Build(Universe, World, Layout, Gc);
+    }
+
+    public string GetMethodSymbol(MethodDesc method) => CanonicalGenerics.GetMethodSymbol(method);
+
+    public int GetOrAssignStackTraceMethodId(MethodDesc method)
+    {
+        if (!World.NeedsStackTraces) return 0;
+        if (_stackTraceMethodIds.TryGetValue(method, out int id)) return id;
+        id = _stackTraceEntries.Count + 1;
+        _stackTraceMethodIds[method] = id;
+        string display = $"{method.DeclaringType.FullName}.{method.Name}()";
+        _stackTraceEntries.Add((id, display));
+        return id;
     }
 
     /// <summary>
@@ -81,11 +113,11 @@ public sealed class CompilationContext
         // *(uint8_t*)(leaf + ((addr >> 8) & 16383)) = 1
         uint dirIdx = fn.BinOp("band", fn.BinOp("u_shr", addr, fn.Icon(NcirType.Ptr, 22)), fn.Icon(NcirType.Ptr, 16383));
         uint dirOff = fn.BinOp("ishl", dirIdx, fn.Icon(NcirType.Ptr, 3));
-        uint dirEntry = fn.Load(NcirType.Ptr, fn.BinOp("i_add", fn.GlobalAddr("netwasm_gc_card_directory"), dirOff), 0);
+        uint dirEntry = fn.Load(NcirType.Ptr, fn.BinOp("i_add", fn.GlobalAddr("netwasm_gc_card_directory"), dirOff), 0, NcirMemFlags.NoTrap);
         uint leaf = fn.BinOp("i_add", fn.GlobalAddr("netwasm_gc_card_sink"), dirEntry);
         uint cardIdx = fn.BinOp("band", fn.BinOp("u_shr", addr, fn.Icon(NcirType.Ptr, 8)), fn.Icon(NcirType.Ptr, 16383));
         uint cardPtr = fn.BinOp("i_add", leaf, cardIdx);
-        fn.Store8(fn.Icon(NcirType.I32, 1), cardPtr, 0);
+        fn.Store8(fn.Icon(NcirType.I32, 1), cardPtr, 0, NcirMemFlags.NoTrap);
     }
 
     public int GetTypeId(TypeDesc t)
@@ -134,6 +166,10 @@ public sealed class CompilationContext
         var ps = new List<NcirType>();
         if (m.HasThis) ps.Add(NcirType.Ptr);
         foreach (var p in m.ParamTypes) ps.Add(ToNcirScalarType(p));
+        if (CanonicalGenerics.NeedsExplicitDictParam(m))
+        {
+            ps.Add(NcirType.Ptr); // hidden canonical generic dictionary pointer
+        }
         if (m.ReturnType.IsStruct)
         {
             ps.Add(NcirType.Ptr); // hidden sret pointer
@@ -162,12 +198,19 @@ public sealed class CompilationContext
         Module.DeclareExtern("initialize", new[] { NcirType.Ptr, NcirType.I32, NcirType.I32 }, Array.Empty<NcirType>());
         Module.DeclareExtern("initialize_finalization", Array.Empty<NcirType>(), Array.Empty<NcirType>());
         Module.DeclareExtern("register_types", new[] { NcirType.Ptr }, Array.Empty<NcirType>());
+        Module.DeclareExtern("register_string_type", new[] { NcirType.I32 }, Array.Empty<NcirType>());
         Module.DeclareExtern("register_static_root", new[] { NcirType.Ptr }, Array.Empty<NcirType>());
         Module.DeclareExtern("register_type_objects", new[] { NcirType.Ptr, NcirType.I32, NcirType.I32 }, Array.Empty<NcirType>());
         Module.DeclareExtern("get_type_object", new[] { NcirType.I32, NcirType.I32 }, new[] { NcirType.Ptr });
         Module.DeclareExtern("type_base_id", new[] { NcirType.I32 }, new[] { NcirType.I32 });
         Module.DeclareExtern("type_is_assignable", new[] { NcirType.I32, NcirType.I32 }, new[] { NcirType.I32 });
         Module.DeclareExtern("is_assignable", new[] { NcirType.Ptr, NcirType.I32 }, new[] { NcirType.I32 });
+
+        // Pay-for-play stack trace hooks (emitted only when World.NeedsStackTraces is true)
+        Module.DeclareExtern("stack_trace_initialize", new[] { NcirType.I32, NcirType.I32 }, Array.Empty<NcirType>());
+        Module.DeclareExtern("stack_trace_register_symbol", new[] { NcirType.I32, NcirType.Ptr, NcirType.I32 }, Array.Empty<NcirType>());
+        Module.DeclareExtern("stack_trace_frame_enter", new[] { NcirType.I32 }, Array.Empty<NcirType>());
+        Module.DeclareExtern("stack_trace_frame_leave", new[] { NcirType.I32 }, Array.Empty<NcirType>());
 
         // GC root & value frames
         Module.DeclareExtern("root_frame_enter", new[] { NcirType.I32 }, new[] { NcirType.Ptr });
@@ -188,6 +231,13 @@ public sealed class CompilationContext
         if (HasInlineAllocationRuns)
         {
             Module.DeclareExternData("collector_allocation_runs", writable: true);
+        }
+        if (World.IsMultithreaded)
+        {
+            Module.DeclareExternData("netcrane_gc_stop_requested", writable: true);
+            Module.DeclareExtern("netcrane_gc_safepoint_slow", Array.Empty<NcirType>(), Array.Empty<NcirType>());
+            Module.DeclareExtern("netcrane_thread_start", new[] { NcirType.Ptr, NcirType.I64 }, new[] { NcirType.I64 });
+            Module.DeclareExtern("netcrane_cctor_run", new[] { NcirType.Ptr, NcirType.Ptr }, Array.Empty<NcirType>());
         }
         if (EmitWriteBarriers)
         {
@@ -438,14 +488,26 @@ public sealed class CompilationContext
 
         fn.SwitchToBlock(bEntry);
         uint flagAddr = fn.GlobalAddr(flagSym);
-        uint flagVal = fn.Load(NcirType.I32, flagAddr);
-        fn.BrIf(flagVal, bDone, bRun);
+        if (World.IsMultithreaded)
+        {
+            uint flagVal = fn.AtomicLoad(NcirType.I32, flagAddr);
+            fn.BrIf(fn.ICmp("eq", flagVal, fn.Icon(NcirType.I32, 2)), bDone, bRun);
 
-        fn.SwitchToBlock(bRun);
-        uint one = fn.Icon(NcirType.I32, 1);
-        fn.Store(one, flagAddr);
-        fn.Call(cctor.SymbolName, hasReturn: false);
-        fn.Jump(bDone);
+            fn.SwitchToBlock(bRun);
+            fn.Call("netcrane_cctor_run", hasReturn: false, flagAddr, fn.FuncAddr(cctor.SymbolName));
+            fn.Jump(bDone);
+        }
+        else
+        {
+            uint flagVal = fn.Load(NcirType.I32, flagAddr);
+            fn.BrIf(flagVal, bDone, bRun);
+
+            fn.SwitchToBlock(bRun);
+            uint one = fn.Icon(NcirType.I32, 1);
+            fn.Store(one, flagAddr);
+            fn.Call(cctor.SymbolName, hasReturn: false);
+            fn.Jump(bDone);
+        }
 
         fn.SwitchToBlock(bDone);
         fn.Return();
@@ -461,7 +523,17 @@ public sealed class CompilationContext
         _coldThrowHelpers[coreExceptionFullName] = sym;
 
         var exType = Universe.TryResolveCoreType(coreExceptionFullName) ?? Universe.ExceptionType;
-        int exTypeId = GetTypeId(exType);
+        int exTypeId = TryGetTypeId(exType);
+        if (exTypeId == 0)
+        {
+            exType = Universe.ExceptionType;
+            exTypeId = TryGetTypeId(exType);
+            if (exTypeId == 0)
+            {
+                exType = Universe.ObjectType;
+                exTypeId = GetTypeId(exType);
+            }
+        }
         var exLayout = Layout.GetLayout(exType);
         var ctor = Universe.GetDeclaredMethods(exType)
             .FirstOrDefault(m => m.IsConstructor && m.ParamTypes.Length == 0 && World.ReachableMethods.Contains(m));
@@ -472,6 +544,7 @@ public sealed class CompilationContext
 
         if (coreExceptionFullName == "System.OutOfMemoryException")
         {
+            EnsurePreallocatedOom();
             uint oom = fn.GlobalAddr(PreallocatedOomSymbol);
             fn.Call("netcrane_throw", false, oom);
             fn.Trap(9);
@@ -499,6 +572,33 @@ public sealed class CompilationContext
         return sym;
     }
 
+    private bool _emittedPreallocatedOom;
+
+    private void EnsurePreallocatedOom()
+    {
+        if (_emittedPreallocatedOom) return;
+        _emittedPreallocatedOom = true;
+        var oomType = Universe.TryResolveCoreType("System.OutOfMemoryException") ?? Universe.ExceptionType;
+        int oomTid = TryGetTypeId(oomType);
+        if (oomTid == 0)
+        {
+            oomType = TryGetTypeId(Universe.ExceptionType) != 0 ? Universe.ExceptionType : Universe.ObjectType;
+            oomTid = GetTypeId(oomType);
+        }
+        var oomLayout = Layout.GetLayout(oomType);
+        var oomBytes = new byte[oomLayout.ObjectSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(oomBytes.AsSpan(0, 4), (uint)oomTid);
+        Module.AddData(new NcirDataObject
+        {
+            Name = PreallocatedOomSymbol,
+            Writable = true,
+            Align = 8,
+            Bytes = oomBytes
+        });
+    }
+
+    private int _emittedStaticTypeObjectCount;
+
     public void EmitGlobalTablesAndStartup()
     {
         // 1. Packed RuntimeTypeTable
@@ -510,42 +610,55 @@ public sealed class CompilationContext
             Bytes = TypeTable.TableBytes
         });
 
-        // 2. Contiguous static RuntimeType objects (stride 16) for all 1..N types
-        int typeCount = TypeTable.OrderedTypes.Count;
-        int runtimeTypeFacadeId = GetTypeId(Universe.RuntimeTypeType);
-        var typeObjBytes = new byte[Math.Max(16, typeCount * TargetLayoutEngine.RuntimeTypeObjectSize)];
-        for (int i = 0; i < typeCount; i++)
+        // 2. Pay-for-play static RuntimeType objects: only emit for observed TypeTokenTypes when
+        //    RuntimeType reflection/typeof/GetType is reachable (other types lazily allocate in get_type_object).
+        if (World.NeedsRuntimeTypeObjects && World.TypeTokenTypes.Count > 0)
         {
-            int off = i * TargetLayoutEngine.RuntimeTypeObjectSize;
-            BinaryPrimitives.WriteUInt32LittleEndian(typeObjBytes.AsSpan(off, 4), (uint)runtimeTypeFacadeId);
-            BinaryPrimitives.WriteUInt32LittleEndian(typeObjBytes.AsSpan(off + TargetLayoutEngine.ObjectHeaderSize, 4), (uint)(i + 1));
+            int runtimeTypeFacadeId = GetTypeId(Universe.RuntimeTypeType);
+            var tokenIds = new List<int>(World.TypeTokenTypes.Count);
+            foreach (var tt in World.TypeTokenTypes)
+            {
+                int tid = TryGetTypeId(tt);
+                if (tid > 0) tokenIds.Add(tid);
+            }
+            tokenIds.Sort();
+            _emittedStaticTypeObjectCount = tokenIds.Count;
+            if (tokenIds.Count > 0)
+            {
+                var typeObjBytes = new byte[tokenIds.Count * TargetLayoutEngine.RuntimeTypeObjectSize];
+                for (int i = 0; i < tokenIds.Count; i++)
+                {
+                    int off = i * TargetLayoutEngine.RuntimeTypeObjectSize;
+                    BinaryPrimitives.WriteUInt32LittleEndian(typeObjBytes.AsSpan(off, 4), (uint)runtimeTypeFacadeId);
+                    BinaryPrimitives.WriteUInt32LittleEndian(typeObjBytes.AsSpan(off + TargetLayoutEngine.ObjectHeaderSize, 4), (uint)tokenIds[i]);
+                }
+                Module.AddData(new NcirDataObject
+                {
+                    Name = StaticTypeObjectsSymbol,
+                    Writable = false,
+                    Align = 8,
+                    Bytes = typeObjBytes
+                });
+            }
         }
-        Module.AddData(new NcirDataObject
-        {
-            Name = StaticTypeObjectsSymbol,
-            Writable = false,
-            Align = 8,
-            Bytes = typeObjBytes
-        });
 
-        // 3. Preallocated OutOfMemoryException object
-        var oomType = Universe.TryResolveCoreType("System.OutOfMemoryException") ?? Universe.ExceptionType;
-        var oomLayout = Layout.GetLayout(oomType);
-        var oomBytes = new byte[oomLayout.ObjectSize];
-        BinaryPrimitives.WriteUInt32LittleEndian(oomBytes.AsSpan(0, 4), (uint)GetTypeId(oomType));
-        Module.AddData(new NcirDataObject
-        {
-            Name = PreallocatedOomSymbol,
-            Writable = true,
-            Align = 8,
-            Bytes = oomBytes
-        });
-
-        // 4. Ensure all reachable static fields have data objects
+        // 3. Ensure all reachable static fields have data objects
         foreach (var sf in World.ReachableStaticFields) EnsureStaticField(sf);
 
-        // 5. Emit delegate trampoline table
-        EmitDelegateTrampolines();
+        // 4. Emit delegate trampoline table (only if delegates are used)
+        if (World.DelegateMethodIds.Count > 0)
+        {
+            EmitDelegateTrampolines();
+        }
+
+        // 5. Emit deduplicated O(1) vtable[slot] tables for all polymorphic virtual/interface calls
+        if (_vtableSlotMethods.Count > 0)
+        {
+            EmitVTables();
+        }
+
+        // 5b. Emit pay-for-play canonical generic runtime dictionaries (__Canon)
+        EmitGenericDictionaries();
 
         // 6. Emit finalizer dispatch function if any finalizers are reachable
         if (World.Finalizers.Count > 0)
@@ -555,6 +668,232 @@ public sealed class CompilationContext
 
         // 7. Emit netcrane_managed_main (exported C entry point called from netcrane_native.c's main())
         EmitManagedMain();
+    }
+
+    private void WriteDictEntry(NcirDataObject obj, int slotIndex, CanonDictEntryValue entry)
+    {
+        uint off = (uint)(slotIndex * 8);
+        switch (entry.Kind)
+        {
+            case CanonDictSlotKind.TypeId:
+            {
+                int tid = TryGetTypeId(entry.Type!);
+                BinaryPrimitives.WriteUInt64LittleEndian(obj.Bytes!.AsSpan((int)off, 8), (uint)tid);
+                break;
+            }
+            case CanonDictSlotKind.ArrayAndElemTid:
+            {
+                int arrTid = TryGetTypeId(entry.Type!);
+                int elTid = TryGetTypeId(entry.ElemType!);
+                BinaryPrimitives.WriteUInt64LittleEndian(obj.Bytes!.AsSpan((int)off, 8), (uint)arrTid);
+                BinaryPrimitives.WriteUInt64LittleEndian(obj.Bytes!.AsSpan((int)off + 8, 8), (uint)elTid);
+                break;
+            }
+            case CanonDictSlotKind.StaticFieldAddr:
+            {
+                string sym = EnsureStaticField(entry.StaticField!);
+                obj.Relocs.Add(new NcirDataReloc(off, "data", sym));
+                break;
+            }
+            case CanonDictSlotKind.CalleeDictAddr:
+            {
+                string sym = CanonicalGenerics.ExplicitDictSymbols[entry.CalleeMethod!];
+                obj.Relocs.Add(new NcirDataReloc(off, "data", sym));
+                break;
+            }
+        }
+    }
+
+    private void EmitGenericDictionaries()
+    {
+        // 1. Per-method explicit dictionaries (static & method-generic __Canon methods)
+        foreach (var (member, sym) in CanonicalGenerics.ExplicitDictSymbols.OrderBy(kv => kv.Value, StringComparer.Ordinal))
+        {
+            var group = CanonicalGenerics.MethodToGroup[member];
+            var obj = new NcirDataObject
+            {
+                Name = sym,
+                Writable = false,
+                Align = 8,
+                Bytes = new byte[Math.Max(1, group.LocalDictSlots) * 8]
+            };
+            int slot = 0;
+            foreach (var entry in group.MemberDictEntries[member])
+            {
+                WriteDictEntry(obj, slot, entry);
+                slot += entry.Kind == CanonDictSlotKind.ArrayAndElemTid ? 2 : 1;
+            }
+            Module.AddData(obj);
+        }
+
+        // 2. Per-type dictionaries + nc_generic_dict_by_type[type_id] table (zero bytes if unused)
+        if (!CanonicalGenerics.HasTypeDictionaries) return;
+
+        var byTypeObj = new NcirDataObject
+        {
+            Name = GenericDictByTypeSymbol,
+            Writable = false,
+            Align = 8,
+            Bytes = new byte[TypeTable.Capacity * 8]
+        };
+
+        foreach (var (allocDt, (canonTypeKey, matchedGenericBase)) in CanonicalGenerics.ConcreteTypeDictBindings.OrderBy(kv => TryGetTypeId(kv.Key)))
+        {
+            int tid = TryGetTypeId(allocDt);
+            if (tid <= 0) continue;
+            int totalSlots = CanonicalGenerics.TypeDictSlotCounts[canonTypeKey];
+            string tdictSym = $"nc_tdict_{tid}";
+            var tdictObj = new NcirDataObject
+            {
+                Name = tdictSym,
+                Writable = false,
+                Align = 8,
+                Bytes = new byte[Math.Max(1, totalSlots) * 8]
+            };
+
+            foreach (var group in CanonicalGenerics.TypeDictGroupsByCanonType[canonTypeKey])
+            {
+                var concreteMember = Universe.GetMethod(matchedGenericBase, group.Representative.Handle, Array.Empty<TypeDesc>());
+                if (!group.MemberDictEntries.TryGetValue(concreteMember, out var entries)) continue;
+                int slot = group.TypeDictBaseSlot;
+                foreach (var entry in entries)
+                {
+                    WriteDictEntry(tdictObj, slot, entry);
+                    slot += entry.Kind == CanonDictSlotKind.ArrayAndElemTid ? 2 : 1;
+                }
+            }
+
+            Module.AddData(tdictObj);
+            byTypeObj.Relocs.Add(new NcirDataReloc((uint)(tid * 8), "data", tdictSym));
+        }
+
+        Module.AddData(byTypeObj);
+    }
+
+    private int GetOrAssignVTableSlot(MethodDesc vcall)
+    {
+        if (_vtableSlots.TryGetValue(vcall, out int slot)) return slot;
+        slot = _vtableSlotMethods.Count;
+        _vtableSlots[vcall] = slot;
+        _vtableSlotMethods.Add(vcall);
+        return slot;
+    }
+
+    private string GetOrCreateUnboxThunk(MethodDesc valueTypeImpl)
+    {
+        if (_unboxThunkSymbols.TryGetValue(valueTypeImpl, out var sym)) return sym;
+        sym = $"nc_unbox_{valueTypeImpl.SymbolName}";
+        _unboxThunkSymbols[valueTypeImpl] = sym;
+
+        var (paramTypes, returnTypes) = GetManagedSignature(valueTypeImpl);
+        var fn = new NcirFunction { Name = sym };
+        foreach (var p in paramTypes) fn.Params.Add(p);
+        foreach (var r in returnTypes) fn.Returns.Add(r);
+        for (int i = 0; i < paramTypes.Length; i++) fn.DeclareVar(paramTypes[i]);
+
+        var b0 = fn.CreateBlock();
+        fn.SwitchToBlock(b0);
+
+        var vl = Layout.GetLayout(valueTypeImpl.DeclaringType);
+        uint[] callArgs = new uint[paramTypes.Length];
+        callArgs[0] = fn.BinOp("i_add", fn.UseVar(0), fn.Icon(NcirType.Ptr, vl.BoxedPayloadOffset));
+        for (int i = 1; i < paramTypes.Length; i++) callArgs[i] = fn.UseVar((uint)i);
+
+        string implSym = GetMethodSymbol(valueTypeImpl);
+        if (returnTypes.Length > 0)
+        {
+            uint rv = fn.Call(implSym, true, callArgs)!.Value;
+            fn.Return(rv);
+        }
+        else
+        {
+            fn.Call(implSym, false, callArgs);
+            fn.Return();
+        }
+
+        Module.Functions.Add(fn);
+        return sym;
+    }
+
+    private bool SignaturesMatch(NcirType[] pA, NcirType[] rA, MethodDesc impl)
+    {
+        var (pB, rB) = GetManagedSignature(impl);
+        if (pA.Length != pB.Length || rA.Length != rB.Length) return false;
+        for (int i = 0; i < pA.Length; i++) if (pA[i] != pB[i]) return false;
+        for (int i = 0; i < rA.Length; i++) if (rA[i] != rB[i]) return false;
+        return true;
+    }
+
+    private void EmitVTables()
+    {
+        int slotCount = _vtableSlotMethods.Count;
+        // Build per-type slot vectors (only for concrete types participating in >= 1 polymorphic vcall)
+        var slotsByType = new Dictionary<int, string?[]>();
+
+        for (int slot = 0; slot < slotCount; slot++)
+        {
+            var vcall = _vtableSlotMethods[slot];
+            if (!World.DispatchMap.TryGetValue(vcall, out var targets)) continue;
+            foreach (var (concreteType, impl) in targets)
+            {
+                int cid = TryGetTypeId(concreteType);
+                if (cid <= 0) continue;
+                if (!slotsByType.TryGetValue(cid, out var arr))
+                {
+                    arr = new string?[slotCount];
+                    slotsByType[cid] = arr;
+                }
+                arr[slot] = impl.DeclaringType.IsValueType
+                    ? GetOrCreateUnboxThunk(impl)
+                    : GetMethodSymbol(impl);
+            }
+        }
+
+        // Deduplicate identical vtable arrays across types sharing the same dispatch targets
+        var keyToVtSym = new Dictionary<string, string>(StringComparer.Ordinal);
+        var typeToVtSym = new Dictionary<int, string>();
+        int nextVtIdx = 0;
+
+        foreach (var (cid, arr) in slotsByType.OrderBy(kv => kv.Key))
+        {
+            string key = string.Join('|', arr.Select(s => s ?? string.Empty));
+            if (!keyToVtSym.TryGetValue(key, out string? vtSym))
+            {
+                vtSym = $"nc_vt_{nextVtIdx++}";
+                keyToVtSym[key] = vtSym;
+
+                var vtObj = new NcirDataObject
+                {
+                    Name = vtSym,
+                    Writable = false,
+                    Align = 8,
+                    Bytes = new byte[slotCount * 8]
+                };
+                for (int s = 0; s < slotCount; s++)
+                {
+                    if (arr[s] is string targetSym)
+                    {
+                        vtObj.Relocs.Add(new NcirDataReloc((uint)(s * 8), "func", targetSym));
+                    }
+                }
+                Module.AddData(vtObj);
+            }
+            typeToVtSym[cid] = vtSym;
+        }
+
+        // Global lookup table indexed directly by semantic type_id: nc_vtable_by_type[type_id] -> nc_vt_*
+        var byTypeObj = new NcirDataObject
+        {
+            Name = VTableByTypeSymbol,
+            Writable = false,
+            Align = 8,
+            Bytes = new byte[TypeTable.Capacity * 8]
+        };
+        foreach (var (cid, vtSym) in typeToVtSym.OrderBy(kv => kv.Key))
+        {
+            byTypeObj.Relocs.Add(new NcirDataReloc((uint)(cid * 8), "data", vtSym));
+        }
+        Module.AddData(byTypeObj);
     }
 
     public string GetVirtualDispatchStub(MethodDesc vcall)
@@ -585,8 +924,6 @@ public sealed class CompilationContext
         fn.Trap(10);
 
         fn.SwitchToBlock(bNonNull);
-        uint actualTypeId = fn.Load(NcirType.I32, thisObj, 0);
-
         World.DispatchMap.TryGetValue(vcall, out var targets);
         targets ??= new List<(TypeDesc, MethodDesc)>();
 
@@ -597,6 +934,72 @@ public sealed class CompilationContext
         var byImpl = targets.GroupBy(t => t.Impl).ToList();
         var bMiss = fn.CreateBlock();
 
+        // Fast path 1: single implementation (e.g., boxed value type or inherited non-overridden method)
+        if (byImpl.Count == 1)
+        {
+            var impl = byImpl[0].Key;
+            uint[] callArgs = (uint[])forwardArgs.Clone();
+            if (impl.DeclaringType.IsValueType)
+            {
+                var vl = Layout.GetLayout(impl.DeclaringType);
+                callArgs[0] = fn.BinOp("i_add", callArgs[0], fn.Icon(NcirType.Ptr, vl.BoxedPayloadOffset));
+            }
+            string implSym = GetMethodSymbol(impl);
+            if (returnTypes.Length > 0)
+            {
+                uint rv = fn.Call(implSym, true, callArgs)!.Value;
+                fn.Return(rv);
+            }
+            else
+            {
+                fn.Call(implSym, false, callArgs);
+                fn.Return();
+            }
+            Module.Functions.Add(fn);
+            return sym;
+        }
+
+        uint actualTypeId = fn.Load(NcirType.I32, thisObj, 0, NcirMemFlags.ReadOnly);
+
+        // Fast path 2: polymorphic (>= 3 implementations or >= 4 concrete types) with uniform ABI -> O(1) vtable[slot]!
+        bool canUseVTable = (byImpl.Count >= 3 || targets.Count >= 4) &&
+                            byImpl.All(g => SignaturesMatch(paramTypes, returnTypes, g.Key));
+        if (canUseVTable)
+        {
+            int slot = GetOrAssignVTableSlot(vcall);
+            uint tid64 = fn.Conv("u_extend", NcirType.Ptr, actualTypeId);
+            uint vtOff = fn.BinOp("ishl", tid64, fn.Icon(NcirType.Ptr, 3));
+            uint vtablePtr = fn.Load(NcirType.Ptr, fn.BinOp("i_add", fn.GlobalAddr(VTableByTypeSymbol), vtOff), 0, NcirMemFlags.RodataTable);
+
+            var bHasVt = fn.CreateBlock();
+            fn.BrIf(fn.ICmp("ne", vtablePtr, fn.Icon(NcirType.Ptr, 0)), bHasVt, bMiss);
+
+            fn.SwitchToBlock(bHasVt);
+            uint fnPtr = fn.Load(NcirType.Ptr, vtablePtr, slot * 8, NcirMemFlags.RodataTable);
+            var bHasFn = fn.CreateBlock();
+            fn.BrIf(fn.ICmp("ne", fnPtr, fn.Icon(NcirType.Ptr, 0)), bHasFn, bMiss);
+
+            fn.SwitchToBlock(bHasFn);
+            if (returnTypes.Length > 0)
+            {
+                uint rv = fn.CallIndirect(fnPtr, paramTypes, returnTypes[0], forwardArgs)!.Value;
+                fn.Return(rv);
+            }
+            else
+            {
+                fn.CallIndirect(fnPtr, paramTypes, null, forwardArgs);
+                fn.Return();
+            }
+
+            fn.SwitchToBlock(bMiss);
+            fn.Call("report_dispatch_miss", false);
+            fn.Trap(11);
+
+            Module.Functions.Add(fn);
+            return sym;
+        }
+
+        // Fast path 3: bimorphic (2 implementations, <= 3 concrete types) or fallback -> compact guarded compare
         foreach (var grp in byImpl)
         {
             var impl = grp.Key;
@@ -622,14 +1025,15 @@ public sealed class CompilationContext
                 var vl = Layout.GetLayout(impl.DeclaringType);
                 callArgs[0] = fn.BinOp("i_add", callArgs[0], fn.Icon(NcirType.Ptr, vl.BoxedPayloadOffset));
             }
+            string implSym = GetMethodSymbol(impl);
             if (returnTypes.Length > 0)
             {
-                uint rv = fn.Call(impl.SymbolName, true, callArgs)!.Value;
+                uint rv = fn.Call(implSym, true, callArgs)!.Value;
                 fn.Return(rv);
             }
             else
             {
-                fn.Call(impl.SymbolName, false, callArgs);
+                fn.Call(implSym, false, callArgs);
                 fn.Return();
             }
             fn.SwitchToBlock(cur);
@@ -665,6 +1069,7 @@ public sealed class CompilationContext
 
             var (rawParams, rawRets) = GetManagedSignature(targetMethod);
             var fn = new NcirFunction { Name = trampName };
+            string directSym = GetMethodSymbol(targetMethod);
             if (targetMethod.HasThis)
             {
                 // Already takes `this` as param 0!
@@ -677,8 +1082,8 @@ public sealed class CompilationContext
                 for (int i = 0; i < rawParams.Length; i++) args[i] = fn.UseVar((uint)i);
                 string callee = targetMethod.IsVirtual && World.VirtualCallTargets.Contains(targetMethod)
                     ? GetVirtualDispatchStub(targetMethod)
-                    : targetMethod.SymbolName;
-                if (callee == targetMethod.SymbolName && targetMethod.DeclaringType.IsValueType)
+                    : directSym;
+                if (callee == directSym && targetMethod.DeclaringType.IsValueType)
                 {
                     var vl = Layout.GetLayout(targetMethod.DeclaringType);
                     args[0] = fn.BinOp("i_add", args[0], fn.Icon(NcirType.Ptr, vl.BoxedPayloadOffset));
@@ -703,10 +1108,10 @@ public sealed class CompilationContext
                 uint[] args = new uint[rawParams.Length];
                 for (int i = 0; i < rawParams.Length; i++) args[i] = fn.UseVar((uint)(i + 1));
                 if (rawRets.Length > 0)
-                    fn.Return(fn.Call(targetMethod.SymbolName, true, args)!.Value);
+                    fn.Return(fn.Call(directSym, true, args)!.Value);
                 else
                 {
-                    fn.Call(targetMethod.SymbolName, false, args);
+                    fn.Call(directSym, false, args);
                     fn.Return();
                 }
             }
@@ -744,7 +1149,7 @@ public sealed class CompilationContext
             fn.BrIf(eq, bCall, bNext);
 
             fn.SwitchToBlock(bCall);
-            fn.Call(fin.SymbolName, false, obj);
+            fn.Call(GetMethodSymbol(fin), false, obj);
             fn.Jump(bDone);
 
             fn.SwitchToBlock(bNext);
@@ -754,6 +1159,88 @@ public sealed class CompilationContext
         fn.SwitchToBlock(bDone);
         fn.Return(fn.Icon(NcirType.I32, 0));
         Module.Functions.Add(fn);
+    }
+
+    private void EmitStackTraceRegistration(NcirFunction fn)
+    {
+        // Locate System.Exception._stackTrace field offset
+        var exLayout = Layout.GetLayout(Universe.ExceptionType);
+        int stackTraceFieldOffset = 0;
+        foreach (var fl in exLayout.InstanceFields)
+        {
+            if (fl.Field.Name == "_stackTrace")
+            {
+                stackTraceFieldOffset = fl.Offset;
+                break;
+            }
+        }
+        if (stackTraceFieldOffset == 0) return;
+
+        int strTid = GetTypeId(Universe.StringType);
+        fn.Call("stack_trace_initialize", false,
+            fn.Icon(NcirType.I32, stackTraceFieldOffset),
+            fn.Icon(NcirType.I32, strTid));
+
+        // Pack all UTF-16LE method names into one rodata blob + one compact descriptor table:
+        // entry[i] = { u32 method_id, u32 byte_offset, u32 char_len } (12 bytes)
+        int totalChars = 0;
+        foreach (var (_, name) in _stackTraceEntries) totalChars += name.Length;
+        var charBytes = new byte[Math.Max(2, totalChars * 2)];
+        var descBytes = new byte[_stackTraceEntries.Count * 12];
+        int charPos = 0;
+        for (int i = 0; i < _stackTraceEntries.Count; i++)
+        {
+            var (id, name) = _stackTraceEntries[i];
+            int byteOff = charPos * 2;
+            for (int c = 0; c < name.Length; c++)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(charBytes.AsSpan((charPos + c) * 2, 2), name[c]);
+            }
+            BinaryPrimitives.WriteUInt32LittleEndian(descBytes.AsSpan(i * 12 + 0, 4), (uint)id);
+            BinaryPrimitives.WriteUInt32LittleEndian(descBytes.AsSpan(i * 12 + 4, 4), (uint)byteOff);
+            BinaryPrimitives.WriteUInt32LittleEndian(descBytes.AsSpan(i * 12 + 8, 4), (uint)name.Length);
+            charPos += name.Length;
+        }
+
+        Module.AddData(new NcirDataObject
+        {
+            Name = StackTraceCharsSymbol,
+            Writable = false,
+            Align = 2,
+            Bytes = charBytes
+        });
+        Module.AddData(new NcirDataObject
+        {
+            Name = StackTraceTableSymbol,
+            Writable = false,
+            Align = 4,
+            Bytes = descBytes
+        });
+
+        // Emit compact startup loop registering all method symbols
+        uint idxVar = fn.DeclareVar(NcirType.I32);
+        fn.DefVar(idxVar, fn.Icon(NcirType.I32, 0));
+        var bLoop = fn.CreateBlock();
+        var bBody = fn.CreateBlock();
+        var bDone = fn.CreateBlock();
+        fn.Jump(bLoop);
+
+        fn.SwitchToBlock(bLoop);
+        uint cur = fn.UseVar(idxVar);
+        fn.BrIf(fn.ICmp("ult", cur, fn.Icon(NcirType.I32, _stackTraceEntries.Count)), bBody, bDone);
+
+        fn.SwitchToBlock(bBody);
+        uint entryOff = fn.BinOp("i_mul", fn.Conv("u_extend", NcirType.Ptr, cur), fn.Icon(NcirType.Ptr, 12));
+        uint entryPtr = fn.BinOp("i_add", fn.GlobalAddr(StackTraceTableSymbol), entryOff);
+        uint mid = fn.Load(NcirType.I32, entryPtr, 0, NcirMemFlags.RodataTable);
+        uint boff = fn.Conv("u_extend", NcirType.Ptr, fn.Load(NcirType.I32, entryPtr, 4, NcirMemFlags.RodataTable));
+        uint clen = fn.Load(NcirType.I32, entryPtr, 8, NcirMemFlags.RodataTable);
+        uint charsPtr = fn.BinOp("i_add", fn.GlobalAddr(StackTraceCharsSymbol), boff);
+        fn.Call("stack_trace_register_symbol", false, mid, charsPtr, clen);
+        fn.DefVar(idxVar, fn.BinOp("i_add", cur, fn.Icon(NcirType.I32, 1)));
+        fn.Jump(bLoop);
+
+        fn.SwitchToBlock(bDone);
     }
 
     private void EmitManagedMain()
@@ -789,14 +1276,24 @@ public sealed class CompilationContext
             fn.Icon(NcirType.I32, TypeTable.Capacity),
             fn.Icon(NcirType.I32, Math.Max(1, staticRootList.Count)));
 
-        // 2. register_types(nc_runtime_type_table)
+        // 2. register_types(nc_runtime_type_table) + register_string_type
         fn.Call("register_types", false, fn.GlobalAddr(TypeTableSymbol));
+        fn.Call("register_string_type", false, fn.Icon(NcirType.I32, GetTypeId(Universe.StringType)));
 
-        // 3. register_type_objects(nc_static_type_objects, count, 16)
-        fn.Call("register_type_objects", false,
-            fn.GlobalAddr(StaticTypeObjectsSymbol),
-            fn.Icon(NcirType.I32, TypeTable.OrderedTypes.Count),
-            fn.Icon(NcirType.I32, TargetLayoutEngine.RuntimeTypeObjectSize));
+        // 3. register_type_objects(nc_static_type_objects, count, 16) — pay-for-play when RuntimeType is used
+        if (_emittedStaticTypeObjectCount > 0)
+        {
+            fn.Call("register_type_objects", false,
+                fn.GlobalAddr(StaticTypeObjectsSymbol),
+                fn.Icon(NcirType.I32, _emittedStaticTypeObjectCount),
+                fn.Icon(NcirType.I32, TargetLayoutEngine.RuntimeTypeObjectSize));
+        }
+
+        // 3b. Pay-for-play managed stack trace initialization & symbol table registration
+        if (World.NeedsStackTraces && _stackTraceEntries.Count > 0)
+        {
+            EmitStackTraceRegistration(fn);
+        }
 
         // 4. initialize_finalization()
         if (World.Finalizers.Count > 0)
@@ -822,7 +1319,11 @@ public sealed class CompilationContext
         // 7. Call managed Main (void Main(), int Main(), void Main(string[]), int Main(string[]))
         var ep = World.EntryPoint;
         uint[] epArgs;
-        if (ep.ParamTypes.Length == 1)
+        if (ep.ParamTypes.Length == 1 && !World.EntryPointUsesArgs)
+        {
+            epArgs = new[] { fn.Icon(NcirType.Ptr, 0) };
+        }
+        else if (ep.ParamTypes.Length == 1)
         {
             // Obtain command line args via Environment.GetCommandLineArgs() or allocate empty string[]
             var envType = Universe.TryResolveCoreType("System.Environment");

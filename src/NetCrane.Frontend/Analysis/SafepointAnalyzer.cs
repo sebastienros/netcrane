@@ -108,7 +108,8 @@ public static class SafepointAnalyzer
                     {
                         var target = u.ResolveMethodEntity(m.Assembly, MetadataTokens.EntityHandle(ins.Token), genCtx);
                         if (constrainedType is null &&
-                            CompileTimeConstants.TryEvalZeroArgConstantCall(u, ctx.Layout, ctx.Gc, target, out _))
+                            (CompileTimeConstants.TryEvalZeroArgConstantCall(u, ctx.Layout, ctx.Gc, target, out _) ||
+                             CompileTimeConstants.TryEvalConstantStringCall(u, ctx.Layout, ctx.Gc, target, out _)))
                         {
                             break;
                         }

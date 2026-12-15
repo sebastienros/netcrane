@@ -78,6 +78,34 @@ int32_t netcrane_fs_rename(const uint8_t *old_path, int32_t old_len, const uint8
 int32_t netcrane_fs_exists(const uint8_t *path, int32_t path_len);
 int32_t netcrane_fs_listdir(const uint8_t *path, int32_t path_len, uint8_t *out_buf, int32_t cap);
 
+// Cooperative GC threading hooks (implemented in native_runtime.c)
+extern volatile int32_t netcrane_gc_stop_requested;
+void netcrane_gc_enable_multithreading(void);
+void netcrane_gc_thread_attach(void);
+void netcrane_gc_thread_detach(void);
+void netcrane_gc_enter_safe(void);
+void netcrane_gc_leave_safe(void);
+void netcrane_gc_safepoint_slow(void);
+
+// OS Threading & Recursive Monitor primitives
+int32_t netcrane_thread_current_id(void);
+int64_t netcrane_thread_start(void (*trampoline)(int64_t), int64_t handle);
+int32_t netcrane_thread_join(int64_t os_handle, int32_t timeout_ms);
+void netcrane_thread_close_handle(int64_t os_handle);
+int32_t netcrane_thread_yield(void);
+
+int64_t netcrane_monitor_create(void);
+void netcrane_monitor_destroy(int64_t handle);
+int32_t netcrane_monitor_enter(int64_t handle, int32_t timeout_ms);
+int32_t netcrane_monitor_exit(int64_t handle);
+int32_t netcrane_monitor_is_entered(int64_t handle);
+int32_t netcrane_monitor_wait(int64_t handle, int32_t timeout_ms);
+int32_t netcrane_monitor_pulse(int64_t handle);
+int32_t netcrane_monitor_pulse_all(int64_t handle);
+
+// Thread-safe static constructor (.cctor) guard
+void netcrane_cctor_run(volatile int32_t *state, void (*cctor_fn)(void));
+
 // Native runtime entry point implemented by the compiled application object
 extern int32_t netcrane_managed_main(void);
 
