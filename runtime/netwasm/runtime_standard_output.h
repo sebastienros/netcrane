@@ -5,16 +5,15 @@
 #define NETWASM_RUNTIME_STANDARD_OUTPUT_H
 
 #include <stddef.h>
+#include <sys/types.h>
 #ifdef _WIN32
 #include <stdint.h>
 typedef ptrdiff_t ssize_t;
-typedef int64_t off_t;
 struct iovec {
     void *iov_base;
     size_t iov_len;
 };
 #else
-#include <sys/types.h>
 #include <sys/uio.h>
 #endif
 
