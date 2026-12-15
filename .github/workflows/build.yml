@@ -56,7 +56,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $candidates = @(
+          $candidates = @()
+          if ($env:VSINSTALLDIR) {
+            $candidates += (Join-Path $env:VSINSTALLDIR "VC\Tools\Llvm\x64\bin")
+          }
+          $candidates += @(
             "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
             "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin",
             "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin",
@@ -66,9 +70,12 @@ jobs:
             if (Test-Path (Join-Path $dir "clang.exe")) {
               Add-Content -Path $env:GITHUB_PATH -Value $dir
               $env:PATH = "$dir;$env:PATH"
+              Write-Host "Using clang from $dir"
               break
             }
           }
+          # Clear MSVC Platform=x64 so MSBuild uses default AnyCPU / Any CPU paths
+          Add-Content -Path $env:GITHUB_ENV -Value "Platform="
           clang --version
           clang -dumpmachine
 
@@ -87,19 +94,15 @@ jobs:
         run: bash ./runtime/build-runtime.sh
 
       - name: Build NetWasm.CoreLib
-        shell: bash
         run: dotnet build corelib/NetWasm.CoreLib/NetWasm.CoreLib.csproj -c Release
 
       - name: Test and build Rust Cranelift backend
-        shell: bash
         run: |
           cargo test --manifest-path backend/netcrane-codegen/Cargo.toml
           cargo build --release --manifest-path backend/netcrane-codegen/Cargo.toml
 
       - name: Build NetCrane solution
-        shell: bash
         run: dotnet build NetCrane.sln -c Release
 
       - name: Run unit and end-to-end tests
-        shell: bash
         run: dotnet test NetCrane.sln -c Release --no-build --verbosity normal
