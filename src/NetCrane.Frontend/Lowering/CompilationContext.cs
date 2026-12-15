@@ -46,6 +46,12 @@ public sealed class CompilationContext
     public const string DelegateTableSymbol = "nc_delegate_trampolines";
     public const string PreallocatedOomSymbol = "nc_preallocated_oom";
 
+    public static string SetjmpSymbolName =>
+        OperatingSystem.IsWindows() &&
+        System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64
+            ? "__intrinsic_setjmpex"
+            : "_setjmp";
+
     public CompilationContext(
         AssemblyUniverse universe,
         ClosedWorld world,
@@ -254,9 +260,9 @@ public sealed class CompilationContext
         Module.DeclareExtern("netcrane_eh_push", new[] { NcirType.Ptr }, new[] { NcirType.Ptr });
         Module.DeclareExtern("netcrane_eh_pop", new[] { NcirType.Ptr }, Array.Empty<NcirType>());
         if (OperatingSystem.IsWindows())
-            Module.DeclareExtern("_setjmp", new[] { NcirType.Ptr, NcirType.Ptr }, new[] { NcirType.I32 });
+            Module.DeclareExtern(SetjmpSymbolName, new[] { NcirType.Ptr, NcirType.Ptr }, new[] { NcirType.I32 });
         else
-            Module.DeclareExtern("_setjmp", new[] { NcirType.Ptr }, new[] { NcirType.I32 });
+            Module.DeclareExtern(SetjmpSymbolName, new[] { NcirType.Ptr }, new[] { NcirType.I32 });
         Module.DeclareExtern("netcrane_throw", new[] { NcirType.Ptr }, Array.Empty<NcirType>());
         Module.DeclareExtern("netcrane_rethrow", new[] { NcirType.Ptr }, Array.Empty<NcirType>());
         Module.DeclareExtern("netcrane_rethrow_unwind", Array.Empty<NcirType>(), Array.Empty<NcirType>());
