@@ -572,7 +572,7 @@ public sealed partial class MethodLowerer
         var addrTakenArgs = new HashSet<int>();
         var addrTakenLocals = new HashSet<int>();
         var usedLocals = new HashSet<int>();
-        bool hasSafepoints = !forceSafepointFree && _ehRegions.Length > 0;
+        bool hasSafepoints = !forceSafepointFree && (_ehRegions.Length > 0 || _ctx.World.IsMultithreaded);
 
         foreach (int leader in _blockLeaders)
         {

@@ -88,6 +88,45 @@ namespace System.Runtime.InteropServices.WebAssembly
 
         [DllImport(Lib, EntryPoint = "netcrane_fs_listdir")]
         internal static extern int FsListDir(byte* path, int pathLen, byte* outBuf, int cap);
+
+        [DllImport(Lib, EntryPoint = "netcrane_thread_current_id")]
+        internal static extern int ThreadCurrentId();
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        internal static extern long ThreadStartManaged(long handle);
+
+        [DllImport(Lib, EntryPoint = "netcrane_thread_join")]
+        internal static extern int ThreadJoin(long osHandle, int timeoutMs);
+
+        [DllImport(Lib, EntryPoint = "netcrane_thread_close_handle")]
+        internal static extern void ThreadCloseHandle(long osHandle);
+
+        [DllImport(Lib, EntryPoint = "netcrane_thread_yield")]
+        internal static extern int ThreadYield();
+
+        [DllImport(Lib, EntryPoint = "netcrane_monitor_create")]
+        internal static extern long MonitorCreate();
+
+        [DllImport(Lib, EntryPoint = "netcrane_monitor_destroy")]
+        internal static extern void MonitorDestroy(long handle);
+
+        [DllImport(Lib, EntryPoint = "netcrane_monitor_enter")]
+        internal static extern int MonitorEnter(long handle, int timeoutMs);
+
+        [DllImport(Lib, EntryPoint = "netcrane_monitor_exit")]
+        internal static extern int MonitorExit(long handle);
+
+        [DllImport(Lib, EntryPoint = "netcrane_monitor_is_entered")]
+        internal static extern int MonitorIsEntered(long handle);
+
+        [DllImport(Lib, EntryPoint = "netcrane_monitor_wait")]
+        internal static extern int MonitorWait(long handle, int timeoutMs);
+
+        [DllImport(Lib, EntryPoint = "netcrane_monitor_pulse")]
+        internal static extern int MonitorPulse(long handle);
+
+        [DllImport(Lib, EntryPoint = "netcrane_monitor_pulse_all")]
+        internal static extern int MonitorPulseAll(long handle);
     }
 
     public sealed class NativePosixPlatform : NetWasmPlatform

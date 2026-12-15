@@ -227,4 +227,178 @@ public class EndToEndTests
             try { Directory.Delete(tmpDir, recursive: true); } catch { }
         }
     }
+
+    [Theory]
+    [InlineData("netwasm")]
+    [InlineData("netwasmgen")]
+    [InlineData("compact")]
+    public void Multithreading_ThreadsAtomicsMonitorAndConcurrentGc_WorksEndToEnd(string gc)
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"nc_w4_mt_{gc}_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        string srcPath = Path.Combine(tmpDir, "Program.cs");
+        string exeExt = OperatingSystem.IsWindows() ? ".exe" : string.Empty;
+        string binPath = Path.Combine(tmpDir, "app" + exeExt);
+        try
+        {
+            File.WriteAllText(srcPath, """
+                using System;
+                using System.Collections.Generic;
+                using System.Threading;
+
+                sealed class Node
+                {
+                    public int Value;
+                    public string Tag;
+                    public Node? Next;
+                    public Node(int v, string tag, Node? next) { Value = v; Tag = tag; Next = next; }
+                }
+
+                class Program
+                {
+                    static int s_atomicSum;
+                    static int s_lockedSum;
+                    static int s_caughtExceptions;
+                    static readonly object s_sumLock = new object();
+
+                    static readonly object s_queueLock = new object();
+                    static readonly Queue<int> s_queue = new Queue<int>();
+                    static bool s_producerDone;
+                    static long s_consumedSum;
+                    static int s_consumedCount;
+
+                    static int Main()
+                    {
+                        int mainTid = Environment.CurrentManagedThreadId;
+                        int[] workerTids = new int[4];
+
+                        // 1. Concurrent OS threads: hardware Interlocked + Monitor lock + concurrent GC allocations + TLS EH
+                        var workers = new Thread[4];
+                        for (int w = 0; w < 4; w++)
+                        {
+                            int workerIdx = w;
+                            workers[w] = new Thread(() =>
+                            {
+                                workerTids[workerIdx] = Environment.CurrentManagedThreadId;
+                                Node? head = null;
+                                for (int i = 1; i <= 4000; i++)
+                                {
+                                    Interlocked.Increment(ref s_atomicSum);
+                                    if ((i & 7) == 0)
+                                    {
+                                        lock (s_sumLock)
+                                        {
+                                            s_lockedSum++;
+                                        }
+                                    }
+                                    if ((i & 15) == 0)
+                                    {
+                                        head = new Node(i, "w" + workerIdx, head);
+                                        if ((i & 255) == 0)
+                                        {
+                                            head = new Node(i, "keep" + workerIdx, null);
+                                        }
+                                    }
+                                    if (i == 500 || i == 2500)
+                                    {
+                                        try
+                                        {
+                                            throw new InvalidOperationException("thread-ex-" + workerIdx);
+                                        }
+                                        catch (InvalidOperationException)
+                                        {
+                                            Interlocked.Increment(ref s_caughtExceptions);
+                                        }
+                                    }
+                                    if (workerIdx == 0 && (i % 1000) == 0)
+                                    {
+                                        GC.Collect();
+                                    }
+                                }
+                                if (head == null || head.Value != 4000)
+                                    throw new Exception("Corrupted thread-local heap node!");
+                            });
+                            workers[w].Start();
+                        }
+                        for (int w = 0; w < 4; w++)
+                        {
+                            workers[w].Join();
+                        }
+
+                        // Verify distinct OS thread IDs
+                        int distinctTids = 1;
+                        for (int i = 0; i < 4; i++)
+                        {
+                            bool unique = workerTids[i] != mainTid && workerTids[i] > 0;
+                            for (int j = 0; j < i; j++)
+                                if (workerTids[i] == workerTids[j]) unique = false;
+                            if (unique) distinctTids++;
+                        }
+
+                        // 2. Monitor.Wait / Monitor.Pulse producer-consumer bounded queue
+                        var consumer = new Thread(() =>
+                        {
+                            while (true)
+                            {
+                                int item;
+                                lock (s_queueLock)
+                                {
+                                    while (s_queue.Count == 0 && !s_producerDone)
+                                    {
+                                        Monitor.Wait(s_queueLock);
+                                    }
+                                    if (s_queue.Count == 0 && s_producerDone)
+                                        break;
+                                    item = s_queue.Dequeue();
+                                    Monitor.PulseAll(s_queueLock);
+                                }
+                                s_consumedSum += item;
+                                s_consumedCount++;
+                            }
+                        });
+                        consumer.Start();
+
+                        for (int i = 1; i <= 200; i++)
+                        {
+                            lock (s_queueLock)
+                            {
+                                while (s_queue.Count >= 8)
+                                {
+                                    Monitor.Wait(s_queueLock);
+                                }
+                                s_queue.Enqueue(i);
+                                Monitor.Pulse(s_queueLock);
+                            }
+                        }
+                        lock (s_queueLock)
+                        {
+                            s_producerDone = true;
+                            Monitor.PulseAll(s_queueLock);
+                        }
+                        consumer.Join();
+
+                        Console.WriteLine("tids=" + distinctTids +
+                            ",atomic=" + s_atomicSum +
+                            ",locked=" + s_lockedSum +
+                            ",caught=" + s_caughtExceptions +
+                            ",qcount=" + s_consumedCount +
+                            ",qsum=" + s_consumedSum);
+                        return 0;
+                    }
+                }
+                """);
+
+            string cli = ResolveCliPath(FindRepoRoot());
+            var (crc, cstdout, cstderr) = Run(cli, srcPath, "--gc", gc, "-o", binPath);
+            Assert.True(crc == 0, $"Compile ({gc}) failed ({crc}):\n{cstdout}\n{cstderr}");
+
+            var (rc, stdout, stderr) = Run(binPath);
+            Assert.True(rc == 0, $"Run ({gc}) failed ({rc}):\n{stdout}\n{stderr}");
+            Assert.Contains("tids=5,atomic=16000,locked=2000,caught=8,qcount=200,qsum=20100", stdout);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
 }

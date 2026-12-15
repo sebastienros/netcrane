@@ -583,4 +583,82 @@ public class FrontendUnitTests
         Assert.Contains(entryFn.Blocks.SelectMany(b => b.Insts), ins => ins.Op == NcirOp.Call && ins.Str == "stack_trace_frame_enter");
         Assert.Contains(entryFn.Blocks.SelectMany(b => b.Insts), ins => ins.Op == NcirOp.Call && ins.Str == "stack_trace_frame_leave");
     }
+
+    private static int _atomicCounter;
+    private static long _volatileVal;
+
+    internal static int HardwareAtomicsEntry()
+    {
+        int a = System.Threading.Interlocked.Increment(ref _atomicCounter);
+        int b = System.Threading.Interlocked.CompareExchange(ref _atomicCounter, 99, a);
+        System.Threading.Interlocked.MemoryBarrier();
+        System.Threading.Volatile.Write(ref _volatileVal, (long)b);
+        return (int)System.Threading.Volatile.Read(ref _volatileVal);
+    }
+
+    internal static int MultithreadedSafepointEntry()
+    {
+        int total = 0;
+        var t = new System.Threading.Thread(() =>
+        {
+            for (int i = 0; i < 10; i++)
+                System.Threading.Interlocked.Increment(ref total);
+        });
+        t.Start();
+        t.Join();
+        return total;
+    }
+
+    [Fact]
+    public void HardwareAtomics_EmitNativeAtomicNcirOps()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(HardwareAtomicsEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+        Assert.False(world.IsMultithreaded);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        var allInsts = ctx.Module.Functions.SelectMany(f => f.Blocks).SelectMany(b => b.Insts).ToList();
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.AtomicRmw);
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.AtomicCas);
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.Fence);
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.AtomicLoad);
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.AtomicStore);
+        // Single-threaded build emits ZERO STW safepoint polls
+        Assert.DoesNotContain(allInsts, ins => ins.Op == NcirOp.Call && ins.Str == "netcrane_gc_safepoint_slow");
+    }
+
+    [Fact]
+    public void MultithreadedBuild_EnablesSafepointPollsAndThreadStartBridge()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(MultithreadedSafepointEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasmGen).Analyze(entry);
+        Assert.True(world.IsMultithreaded);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasmGen, "speed");
+        Assert.False(ctx.HasInlineAllocationRuns);
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        var allInsts = ctx.Module.Functions.SelectMany(f => f.Blocks).SelectMany(b => b.Insts).ToList();
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.Call && ins.Str == "netcrane_gc_safepoint_slow");
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.Call && ins.Str == "netcrane_thread_start");
+        Assert.Contains(world.ReachableMethods, m => m.Name == "RunThreadByHandle");
+    }
 }

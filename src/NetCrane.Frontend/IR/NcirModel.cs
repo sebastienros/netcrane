@@ -129,7 +129,22 @@ public enum NcirOp : byte
     BrIf = 78,
     BrTable = 79,
     Return = 80,
-    Trap = 81
+    Trap = 81,
+    AtomicRmw = 82,
+    AtomicCas = 83,
+    Fence = 84,
+    AtomicLoad = 85,
+    AtomicStore = 86
+}
+
+public enum NcirAtomicOp : byte
+{
+    Add = 0,
+    Sub = 1,
+    Xchg = 2,
+    And = 3,
+    Or = 4,
+    Xor = 5
 }
 
 public struct NcirInst
@@ -487,6 +502,37 @@ public sealed class NcirFunction
         Emit(new NcirInst { Op = NcirOp.MemSet, A = dstAddr, B = valByte, C = len });
     }
 
+    public uint AtomicRmw(NcirAtomicOp op, NcirType ty, uint addr, uint val)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.AtomicRmw, Type = ty, Aux = (byte)op, A = d, B = addr, C = val });
+        return d;
+    }
+
+    public uint AtomicCas(NcirType ty, uint addr, uint expected, uint replacement)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.AtomicCas, Type = ty, A = d, B = addr, C = expected, D = replacement });
+        return d;
+    }
+
+    public void Fence()
+    {
+        Emit(new NcirInst { Op = NcirOp.Fence });
+    }
+
+    public uint AtomicLoad(NcirType ty, uint addr)
+    {
+        uint d = NextVal();
+        Emit(new NcirInst { Op = NcirOp.AtomicLoad, Type = ty, A = d, B = addr });
+        return d;
+    }
+
+    public void AtomicStore(NcirType ty, uint val, uint addr)
+    {
+        Emit(new NcirInst { Op = NcirOp.AtomicStore, Type = ty, A = val, B = addr });
+    }
+
     public void Jump(NcirBlock target)
     {
         Emit(new NcirInst { Op = NcirOp.Jump, A = (uint)target.Id }, terminates: true);
@@ -765,6 +811,16 @@ public sealed class NcirModule
                             break;
                         case NcirOp.Trap:
                             bw.Write(ins.Aux); break;
+                        case NcirOp.AtomicRmw:
+                            bw.Write(ins.A); bw.Write(ins.Aux); bw.Write((byte)ins.Type); bw.Write(ins.B); bw.Write(ins.C); break;
+                        case NcirOp.AtomicCas:
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); bw.Write(ins.C); bw.Write(ins.D); break;
+                        case NcirOp.Fence:
+                            break;
+                        case NcirOp.AtomicLoad:
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); break;
+                        case NcirOp.AtomicStore:
+                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.B); break;
                     }
                 }
             }
@@ -806,6 +862,8 @@ public sealed class NcirModule
         NcirOp.MemCopy => "mem_copy", NcirOp.MemSet => "mem_set",
         NcirOp.Jump => "jump", NcirOp.BrIf => "br_if", NcirOp.BrTable => "br_table",
         NcirOp.Return => "return", NcirOp.Trap => "trap",
+        NcirOp.AtomicRmw => "atomic_rmw", NcirOp.AtomicCas => "atomic_cas",
+        NcirOp.Fence => "fence", NcirOp.AtomicLoad => "atomic_load", NcirOp.AtomicStore => "atomic_store",
         _ => throw new ArgumentOutOfRangeException(nameof(op))
     };
 
@@ -919,6 +977,18 @@ public sealed class NcirModule
                 break;
             case NcirOp.Trap:
                 w.WriteNumber("code", ins.Aux); break;
+            case NcirOp.AtomicRmw:
+                w.WriteNumber("dst", ins.A); w.WriteNumber("atomic_op", ins.Aux); w.WriteString("ty", ins.Type.ToWireName());
+                w.WriteNumber("addr", ins.B); w.WriteNumber("val", ins.C); break;
+            case NcirOp.AtomicCas:
+                w.WriteNumber("dst", ins.A); w.WriteString("ty", ins.Type.ToWireName());
+                w.WriteNumber("addr", ins.B); w.WriteNumber("expected", ins.C); w.WriteNumber("replacement", ins.D); break;
+            case NcirOp.Fence:
+                break;
+            case NcirOp.AtomicLoad:
+                w.WriteNumber("dst", ins.A); w.WriteString("ty", ins.Type.ToWireName()); w.WriteNumber("addr", ins.B); break;
+            case NcirOp.AtomicStore:
+                w.WriteNumber("val", ins.A); w.WriteString("ty", ins.Type.ToWireName()); w.WriteNumber("addr", ins.B); break;
         }
         w.WriteEndObject();
     }

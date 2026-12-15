@@ -224,7 +224,7 @@ public sealed partial class MethodLowerer
         if (_hasSafepoints && !forceNoRoot && (ty.IsReferenceType || ty.IsByRef))
         {
             int slot = _rootSlotCount++;
-            if (_ehRegions.Length == 0 && !addrTaken)
+            if (_ehRegions.Length == 0 && !addrTaken && !_ctx.World.IsMultithreaded)
             {
                 uint ssaV = isArg ? argParamVar : _fn.DeclareVar(NcirType.Ptr);
                 _ssaRootVars.Add((ssaV, slot));
@@ -273,7 +273,7 @@ public sealed partial class MethodLowerer
         AnalyzeBasicBlockPeepholes();
 
         // Intra-procedural escape analysis for stack-allocating small non-escaping objects
-        if (_ehRegions.Length == 0 && _trimInfo is not null)
+        if (_ehRegions.Length == 0 && _trimInfo is not null && !_ctx.World.IsMultithreaded)
         {
             _escapeInfo = EscapeAnalyzer.Analyze(_ctx, _method, _insts, _trimInfo, _argTypes, _localTypes, _genCtx, hasExceptionRegions: false);
             if (_escapeInfo.HasStackAllocs)
@@ -304,6 +304,10 @@ public sealed partial class MethodLowerer
         if (_hasSafepoints)
         {
             int extra = _ehRegions.Length > 0 ? Math.Max(1, _maxTempRootSlots) : _maxTempRootSlots;
+            if (_ctx.World.IsMultithreaded)
+            {
+                extra = Math.Max(extra, _maxObservedStackDepth);
+            }
             _rootSlotCount += extra;
         }
 
@@ -981,31 +985,39 @@ public sealed partial class MethodLowerer
             _fn.Call("stack_trace_frame_enter", false, _fn.Icon(NcirType.I32, _stackTraceMethodId));
         }
 
-        // 1. Enter shadow root frame if needed (inline arena bump fast path, cold fallback on chunk boundary)
+        // 1. Enter shadow root frame if needed (inline arena bump fast path in single-threaded mode; per-thread call in multithreaded mode)
         if (_rootSlotCount > 0)
         {
             _rootFrameVar = _fn.DeclareVar(NcirType.Ptr);
             int slotBytes = _rootSlotCount * 8;
-            uint arena = _fn.GlobalAddr("root_frame_arena");
-            uint cur = _fn.Load(NcirType.Ptr, arena, 8, NcirMemFlags.NoTrap);
-            uint lim = _fn.Load(NcirType.Ptr, arena, 16, NcirMemFlags.NoTrap);
-            uint avail = _fn.BinOp("i_sub", lim, cur);
-            var bFast = _fn.CreateBlock();
-            var bSlow = _fn.CreateBlock();
-            var bDone = _fn.CreateBlock();
-            _fn.BrIf(_fn.ICmp("uge", avail, _fn.Icon(NcirType.Ptr, slotBytes)), bFast, bSlow);
+            if (_ctx.World.IsMultithreaded)
+            {
+                uint rf = _fn.Call("root_frame_enter", true, _fn.Icon(NcirType.I32, _rootSlotCount))!.Value;
+                _fn.DefVar(_rootFrameVar.Value, rf);
+            }
+            else
+            {
+                uint arena = _fn.GlobalAddr("root_frame_arena");
+                uint cur = _fn.Load(NcirType.Ptr, arena, 8, NcirMemFlags.NoTrap);
+                uint lim = _fn.Load(NcirType.Ptr, arena, 16, NcirMemFlags.NoTrap);
+                uint avail = _fn.BinOp("i_sub", lim, cur);
+                var bFast = _fn.CreateBlock();
+                var bSlow = _fn.CreateBlock();
+                var bDone = _fn.CreateBlock();
+                _fn.BrIf(_fn.ICmp("uge", avail, _fn.Icon(NcirType.Ptr, slotBytes)), bFast, bSlow);
 
-            _fn.SwitchToBlock(bFast);
-            _fn.Store(_fn.BinOp("i_add", cur, _fn.Icon(NcirType.Ptr, slotBytes)), arena, 8, NcirMemFlags.NoTrap);
-            _fn.DefVar(_rootFrameVar.Value, cur);
-            _fn.Jump(bDone);
+                _fn.SwitchToBlock(bFast);
+                _fn.Store(_fn.BinOp("i_add", cur, _fn.Icon(NcirType.Ptr, slotBytes)), arena, 8, NcirMemFlags.NoTrap);
+                _fn.DefVar(_rootFrameVar.Value, cur);
+                _fn.Jump(bDone);
 
-            _fn.SwitchToBlock(bSlow);
-            uint slowRf = _fn.Call("root_frame_enter", true, _fn.Icon(NcirType.I32, _rootSlotCount))!.Value;
-            _fn.DefVar(_rootFrameVar.Value, slowRf);
-            _fn.Jump(bDone);
+                _fn.SwitchToBlock(bSlow);
+                uint slowRf = _fn.Call("root_frame_enter", true, _fn.Icon(NcirType.I32, _rootSlotCount))!.Value;
+                _fn.DefVar(_rootFrameVar.Value, slowRf);
+                _fn.Jump(bDone);
 
-            _fn.SwitchToBlock(bDone);
+                _fn.SwitchToBlock(bDone);
+            }
             EmitZeroBytes(_fn.UseVar(_rootFrameVar.Value), slotBytes);
         }
 
@@ -1077,6 +1089,12 @@ public sealed partial class MethodLowerer
                 _fn.DefVar(st.SsaVar, EmitZeroScalar(CompilationContext.ToNcirScalarType(st.Type)));
             }
         }
+
+        // 5. Cooperative GC safepoint poll at method entry in multithreaded builds
+        if (_ctx.World.IsMultithreaded && !_isInlined)
+        {
+            EmitCooperativeSafepointPoll(null);
+        }
     }
 
     private void EmitEpilogueFramesLeave()
@@ -1088,22 +1106,29 @@ public sealed partial class MethodLowerer
         if (_rootFrameVar.HasValue)
         {
             uint frame = _fn.UseVar(_rootFrameVar.Value);
-            uint arena = _fn.GlobalAddr("root_frame_arena");
-            uint begin = _fn.Load(NcirType.Ptr, arena, 24, NcirMemFlags.NoTrap);
-            var bSlow = _fn.CreateBlock();
-            var bFast = _fn.CreateBlock();
-            var bDone = _fn.CreateBlock();
-            _fn.BrIf(_fn.ICmp("eq", frame, begin), bSlow, bFast);
+            if (_ctx.World.IsMultithreaded)
+            {
+                _fn.Call("root_frame_leave", false, frame);
+            }
+            else
+            {
+                uint arena = _fn.GlobalAddr("root_frame_arena");
+                uint begin = _fn.Load(NcirType.Ptr, arena, 24, NcirMemFlags.NoTrap);
+                var bSlow = _fn.CreateBlock();
+                var bFast = _fn.CreateBlock();
+                var bDone = _fn.CreateBlock();
+                _fn.BrIf(_fn.ICmp("eq", frame, begin), bSlow, bFast);
 
-            _fn.SwitchToBlock(bFast);
-            _fn.Store(frame, arena, 8, NcirMemFlags.NoTrap);
-            _fn.Jump(bDone);
+                _fn.SwitchToBlock(bFast);
+                _fn.Store(frame, arena, 8, NcirMemFlags.NoTrap);
+                _fn.Jump(bDone);
 
-            _fn.SwitchToBlock(bSlow);
-            _fn.Call("root_frame_leave", false, frame);
-            _fn.Jump(bDone);
+                _fn.SwitchToBlock(bSlow);
+                _fn.Call("root_frame_leave", false, frame);
+                _fn.Jump(bDone);
 
-            _fn.SwitchToBlock(bDone);
+                _fn.SwitchToBlock(bDone);
+            }
         }
         if (_stackTraceMethodId > 0)
         {
@@ -1288,12 +1313,73 @@ public sealed partial class MethodLowerer
         }
     }
 
+    private void EmitCooperativeSafepointPoll(List<StackItem>? stack)
+    {
+        List<(int StackIndex, uint TempVar)>? refSlots = null;
+        if (stack is not null && stack.Count > 0 && _rootFrameVar.HasValue)
+        {
+            for (int i = 0; i < stack.Count; i++)
+            {
+                var t = stack[i].Type;
+                if ((t.IsReferenceType || t.IsByRef) && (stack[i].Hints & ValueHints.StackAllocated) == 0)
+                {
+                    refSlots ??= new List<(int, uint)>();
+                    uint tv = _fn.DeclareVar(NcirType.Ptr);
+                    _fn.DefVar(tv, stack[i].Val);
+                    refSlots.Add((i, tv));
+                }
+            }
+        }
+
+        uint flagAddr = _fn.GlobalAddr("netcrane_gc_stop_requested");
+        uint flag = _fn.Load(NcirType.I32, flagAddr, 0, NcirMemFlags.NoTrap);
+        var bSlow = _fn.CreateBlock();
+        var bCont = _fn.CreateBlock();
+        _fn.BrIf(_fn.ICmp("ne", flag, _fn.Icon(NcirType.I32, 0)), bSlow, bCont);
+
+        _fn.SwitchToBlock(bSlow);
+        if (refSlots is not null)
+        {
+            uint rf = _fn.UseVar(_rootFrameVar!.Value);
+            foreach (var (idx, tv) in refSlots)
+            {
+                _fn.Store(_fn.UseVar(tv), rf, (_tempRootBase + idx) * 8, NcirMemFlags.NoTrap);
+            }
+        }
+        _fn.Call("netcrane_gc_safepoint_slow", false);
+        if (refSlots is not null)
+        {
+            uint rf = _fn.UseVar(_rootFrameVar!.Value);
+            uint zero = _fn.Icon(NcirType.Ptr, 0);
+            foreach (var (idx, tv) in refSlots)
+            {
+                uint reloaded = _fn.Load(NcirType.Ptr, rf, (_tempRootBase + idx) * 8, NcirMemFlags.NoTrap);
+                _fn.DefVar(tv, reloaded);
+                _fn.Store(zero, rf, (_tempRootBase + idx) * 8, NcirMemFlags.NoTrap);
+            }
+        }
+        _fn.Jump(bCont);
+
+        _fn.SwitchToBlock(bCont);
+        if (refSlots is not null && stack is not null)
+        {
+            foreach (var (idx, tv) in refSlots)
+            {
+                stack[idx] = new StackItem(_fn.UseVar(tv), stack[idx].Type);
+            }
+        }
+    }
+
     private void EmitTransitionToOffset(int targetOffset, List<StackItem> stack, int fromOffset)
     {
         if (!_ilOffsetToBlock.TryGetValue(targetOffset, out var targetBlock))
         {
             _fn.Trap(31);
             return;
+        }
+        if (_ctx.World.IsMultithreaded && !_isInlined && fromOffset >= 0 && targetOffset <= fromOffset)
+        {
+            EmitCooperativeSafepointPoll(stack);
         }
         var dstVars = _entryStackVars[targetOffset];
         var dstTypes = _entryStackTypes[targetOffset];

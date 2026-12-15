@@ -27,7 +27,7 @@ public sealed class CompilationContext
     public NcirModule Module { get; }
     public GcKind Gc { get; }
     public bool EmitWriteBarriers => Gc == GcKind.NetWasmGen;
-    public bool HasInlineAllocationRuns => Gc is GcKind.NetWasm or GcKind.NetWasmGen or GcKind.Compact;
+    public bool HasInlineAllocationRuns => !World.IsMultithreaded && Gc is GcKind.NetWasm or GcKind.NetWasmGen or GcKind.Compact;
     /// <summary>Memoized safepoint-free IL inliner depth: -1 = not inlinable, 0..3 = required nesting depth.</summary>
     public Dictionary<MethodDesc, int> InlineDepthCache { get; } = new();
     /// <summary>Memoized non-escaping parameter analysis cache for EscapeAnalyzer.</summary>
@@ -221,6 +221,12 @@ public sealed class CompilationContext
         if (HasInlineAllocationRuns)
         {
             Module.DeclareExternData("collector_allocation_runs", writable: true);
+        }
+        if (World.IsMultithreaded)
+        {
+            Module.DeclareExternData("netcrane_gc_stop_requested", writable: true);
+            Module.DeclareExtern("netcrane_gc_safepoint_slow", Array.Empty<NcirType>(), Array.Empty<NcirType>());
+            Module.DeclareExtern("netcrane_thread_start", new[] { NcirType.Ptr, NcirType.I64 }, new[] { NcirType.I64 });
         }
         if (EmitWriteBarriers)
         {

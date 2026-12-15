@@ -8,8 +8,8 @@ use base64::Engine as _;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    self, types, AbiParam, Block, BlockCall, InstBuilder, JumpTableData, MemFlagsData, Signature,
-    StackSlot, StackSlotData, StackSlotKind, TrapCode, Type, Value,
+    self, types, AbiParam, AtomicRmwOp, Block, BlockCall, InstBuilder, JumpTableData, MemFlagsData,
+    Signature, StackSlot, StackSlotData, StackSlotKind, TrapCode, Type, Value,
 };
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_codegen::settings::{self, Configurable};
@@ -1056,6 +1056,47 @@ fn lower_function(
                     builder.call_memset(frontend_config, d, vb, l);
                 }
 
+                // Hardware atomics & memory ordering
+                NcirInst::AtomicRmw { dst, atomic_op, ty, addr, val } => {
+                    let t = to_clif_type(*ty, ptr_ty);
+                    let a = coerce_to(&mut builder, get_val(&vals, *addr, &f.name)?, ptr_ty);
+                    let v = coerce_to(&mut builder, get_val(&vals, *val, &f.name)?, t);
+                    let rmw_op = match *atomic_op {
+                        0 => AtomicRmwOp::Add,
+                        1 => AtomicRmwOp::Sub,
+                        2 => AtomicRmwOp::Xchg,
+                        3 => AtomicRmwOp::And,
+                        4 => AtomicRmwOp::Or,
+                        5 => AtomicRmwOp::Xor,
+                        other => return Err(format!("Fn '{}': invalid AtomicRmw op {other}", f.name)),
+                    };
+                    let old = builder.ins().atomic_rmw(t, mem_flags, rmw_op, a, v);
+                    vals.insert(*dst, old);
+                }
+                NcirInst::AtomicCas { dst, ty, addr, expected, replacement } => {
+                    let t = to_clif_type(*ty, ptr_ty);
+                    let a = coerce_to(&mut builder, get_val(&vals, *addr, &f.name)?, ptr_ty);
+                    let e = coerce_to(&mut builder, get_val(&vals, *expected, &f.name)?, t);
+                    let r = coerce_to(&mut builder, get_val(&vals, *replacement, &f.name)?, t);
+                    let old = builder.ins().atomic_cas(mem_flags, a, e, r);
+                    vals.insert(*dst, old);
+                }
+                NcirInst::Fence => {
+                    builder.ins().fence();
+                }
+                NcirInst::AtomicLoad { dst, ty, addr } => {
+                    let t = to_clif_type(*ty, ptr_ty);
+                    let a = coerce_to(&mut builder, get_val(&vals, *addr, &f.name)?, ptr_ty);
+                    let v = builder.ins().atomic_load(t, mem_flags, a);
+                    vals.insert(*dst, v);
+                }
+                NcirInst::AtomicStore { val, ty, addr } => {
+                    let t = to_clif_type(*ty, ptr_ty);
+                    let a = coerce_to(&mut builder, get_val(&vals, *addr, &f.name)?, ptr_ty);
+                    let v = coerce_to(&mut builder, get_val(&vals, *val, &f.name)?, t);
+                    builder.ins().atomic_store(mem_flags, v, a);
+                }
+
                 // Terminators
                 NcirInst::Jump { target } => {
                     let tb = *blocks
@@ -1304,6 +1345,54 @@ mod tests {
             assert!(clif.contains("readonly"), "missing readonly MemFlags in CLIF for {triple}");
             assert!(clif.contains("notrap"), "missing notrap MemFlags in CLIF for {triple}");
             assert!(clif.contains("can_move"), "missing can_move MemFlags in CLIF for {triple}");
+        }
+    }
+
+    #[test]
+    fn compiles_hardware_atomics_for_all_six_release_targets() {
+        let ncir = NcirModule {
+            pointer_size: 8,
+            opt_level: "speed".to_string(),
+            extern_funcs: vec![],
+            data_objects: vec![],
+            functions: vec![NcirFunction {
+                name: "atomic_test".to_string(),
+                exported: true,
+                params: vec![NcirType::Ptr, NcirType::I64],
+                returns: vec![NcirType::I64],
+                vars: vec![NcirType::Ptr, NcirType::I64],
+                stack_slots: vec![],
+                blocks: vec![NcirBlock {
+                    insts: vec![
+                        NcirInst::UseVar { dst: 0, var: 0 },
+                        NcirInst::UseVar { dst: 1, var: 1 },
+                        NcirInst::AtomicStore { val: 1, ty: NcirType::I64, addr: 0 },
+                        NcirInst::Fence,
+                        NcirInst::AtomicLoad { dst: 2, ty: NcirType::I64, addr: 0 },
+                        NcirInst::AtomicRmw { dst: 3, atomic_op: 0, ty: NcirType::I64, addr: 0, val: 1 },
+                        NcirInst::AtomicCas { dst: 4, ty: NcirType::I64, addr: 0, expected: 3, replacement: 2 },
+                        NcirInst::Return { val: Some(4) },
+                    ],
+                }],
+            }],
+        };
+        let targets = [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ];
+        for triple in targets {
+            let out = compile_module(&ncir, Some("speed"), true, Some(triple))
+                .unwrap_or_else(|e| panic!("Atomics failed for {triple}: {e}"));
+            let clif = out.clif_text.as_deref().unwrap_or("");
+            assert!(clif.contains("atomic_rmw"), "missing atomic_rmw for {triple}");
+            assert!(clif.contains("atomic_cas"), "missing atomic_cas for {triple}");
+            assert!(clif.contains("fence"), "missing fence for {triple}");
+            assert!(clif.contains("atomic_load"), "missing atomic_load for {triple}");
+            assert!(clif.contains("atomic_store"), "missing atomic_store for {triple}");
         }
     }
 }

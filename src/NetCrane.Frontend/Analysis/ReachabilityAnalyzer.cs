@@ -39,6 +39,8 @@ public sealed class ClosedWorld
     public bool EntryPointUsesArgs { get; init; }
     /// <summary>True only when Exception.StackTrace / Exception.ToString / Environment.StackTrace / StackTrace is reachable.</summary>
     public bool NeedsStackTraces { get; init; }
+    /// <summary>True when System.Threading.Thread.Start is reachable (enables cooperative STW GC polls and thread-safe runtime paths).</summary>
+    public bool IsMultithreaded { get; init; }
 }
 
 public sealed class ReachabilityAnalyzer
@@ -61,6 +63,7 @@ public sealed class ReachabilityAnalyzer
     private bool _needsRuntimeTypeObjects;
     private bool _entryPointUsesArgs;
     private bool _needsStackTraces;
+    private bool _isMultithreaded;
 
     private readonly Queue<MethodDesc> _methodWorklist = new();
     private readonly Queue<TypeDesc> _allocatedWorklist = new();
@@ -179,7 +182,8 @@ public sealed class ReachabilityAnalyzer
             MethodTrimInfos = _trimInfos,
             NeedsRuntimeTypeObjects = _needsRuntimeTypeObjects,
             EntryPointUsesArgs = _entryPointUsesArgs,
-            NeedsStackTraces = _needsStackTraces
+            NeedsStackTraces = _needsStackTraces,
+            IsMultithreaded = _isMultithreaded
         };
     }
 
@@ -300,14 +304,23 @@ public sealed class ReachabilityAnalyzer
             return;
         if (!_reachableMethods.Add(m)) return;
 
+        string declName = m.DeclaringType is DefinedTypeDesc mdt ? mdt.BaseFullName : m.DeclaringType.FullName;
         if (!_needsStackTraces)
         {
-            string declName = m.DeclaringType is DefinedTypeDesc mdt ? mdt.BaseFullName : m.DeclaringType.FullName;
             if ((declName == "System.Exception" && m.Name is "get_StackTrace" or "get_CapturedStackTrace" or "ToString") ||
                 (declName == "System.Environment" && m.Name == "get_StackTrace") ||
                 declName == "System.Diagnostics.StackTrace")
             {
                 _needsStackTraces = true;
+            }
+        }
+        if (!_isMultithreaded && declName == "System.Threading.Thread" && m.Name is "Start" or "StartCore")
+        {
+            _isMultithreaded = true;
+            if (m.DeclaringType is DefinedTypeDesc threadType)
+            {
+                var tramp = _u.GetDeclaredMethods(threadType).FirstOrDefault(tm => tm.Name == "RunThreadByHandle");
+                if (tramp is not null) MarkMethodReachable(tramp);
             }
         }
 
@@ -985,9 +998,11 @@ public sealed class ReachabilityAnalyzer
             method.Name is "LeadingZeroCount" or "TrailingZeroCount" or "PopCount" or "RotateLeft" or "RotateRight")
             return true;
         if (decl == "System.Threading.Interlocked" &&
-            method.Name is "CompareExchange" or "Exchange" or "Add" or "Increment" or "Decrement" or "Read" or "MemoryBarrier")
+            method.Name is "CompareExchange" or "Exchange" or "Add" or "Increment" or "Decrement" or "And" or "Or" or "Read" or "MemoryBarrier" or "MemoryBarrierProcessWide")
             return true;
         if (decl == "System.Threading.Volatile" && method.Name is "Read" or "Write")
+            return true;
+        if (decl == "System.Runtime.InteropServices.WebAssembly.NetCraneNative" && method.Name == "ThreadStartManaged")
             return true;
         if (decl is "System.Collections.Generic.ArraySortHelper`1" or "System.Collections.Generic.ArraySortHelper`2" &&
             method.Name == "CreateArraySortHelper")

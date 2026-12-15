@@ -216,6 +216,13 @@ pub enum NcirInst {
     MemCopy { dst_addr: u32, src_addr: u32, len: u32 },
     MemSet { dst_addr: u32, val_byte: u32, len: u32 },
 
+    // Hardware atomics & memory ordering (atomic_op: 0=add, 1=sub, 2=xchg, 3=and, 4=or, 5=xor)
+    AtomicRmw { dst: u32, atomic_op: u8, ty: NcirType, addr: u32, val: u32 },
+    AtomicCas { dst: u32, ty: NcirType, addr: u32, expected: u32, replacement: u32 },
+    Fence,
+    AtomicLoad { dst: u32, ty: NcirType, addr: u32 },
+    AtomicStore { val: u32, ty: NcirType, addr: u32 },
+
     // Terminators
     Jump { target: u32 },
     BrIf { cond: u32, then_block: u32, else_block: u32 },

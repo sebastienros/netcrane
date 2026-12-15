@@ -15,7 +15,12 @@ namespace System
         public static int CurrentManagedThreadId
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => 1;
+            get =>
+#if NETCRANE
+                System.Runtime.InteropServices.WebAssembly.NetCraneNative.ThreadCurrentId();
+#else
+                1;
+#endif
         }
 
         public static bool Is64BitProcess => IntPtr.Size == 8;

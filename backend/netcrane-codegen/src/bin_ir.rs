@@ -363,6 +363,11 @@ pub fn parse_binary(bytes: &[u8]) -> Result<NcirModule, String> {
                         NcirInst::Return { val }
                     }
                     81 => NcirInst::Trap { code: c.read_u8()? },
+                    82 => NcirInst::AtomicRmw { dst: c.read_u32()?, atomic_op: c.read_u8()?, ty: c.read_type()?, addr: c.read_u32()?, val: c.read_u32()? },
+                    83 => NcirInst::AtomicCas { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()?, expected: c.read_u32()?, replacement: c.read_u32()? },
+                    84 => NcirInst::Fence,
+                    85 => NcirInst::AtomicLoad { dst: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()? },
+                    86 => NcirInst::AtomicStore { val: c.read_u32()?, ty: c.read_type()?, addr: c.read_u32()? },
                     other => return Err(format!("invalid NCIR binary opcode {other}")),
                 };
                 insts.push(inst);

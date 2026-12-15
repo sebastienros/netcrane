@@ -217,6 +217,7 @@ public static class CompilerDriver
                     libNative,
                     "-Wl,--end-group",
                     "-lm",
+                    "-lpthread",
                     "-o", outFull
                 });
             }

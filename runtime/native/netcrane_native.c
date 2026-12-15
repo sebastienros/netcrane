@@ -21,11 +21,14 @@
 #include <bcrypt.h>
 #include <direct.h>
 #include <io.h>
+#include <process.h>
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
 #else
 #include <dirent.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -34,6 +37,12 @@
 #include <sys/random.h>
 extern char **environ;
 #endif
+#endif
+
+#if defined(_MSC_VER)
+#define NC_THREAD_LOCAL __declspec(thread)
+#else
+#define NC_THREAD_LOCAL _Thread_local
 #endif
 
 #include "runtime_clock_reader.h"
@@ -238,7 +247,7 @@ uint64_t runtime_random_seed(void)
 // Exception Unwinding Bridge (zero overhead on non-try functions)
 // ============================================================================
 
-static NetCraneEhNode *g_eh_top = NULL;
+static NC_THREAD_LOCAL NetCraneEhNode *g_eh_top = NULL;
 
 uint32_t netcrane_eh_node_size(void)
 {
@@ -496,6 +505,7 @@ _Noreturn void netcrane_exit(int32_t exit_code)
 
 void netcrane_sleep_ns(uint64_t nanoseconds)
 {
+    netcrane_gc_enter_safe();
 #if defined(_WIN32)
     DWORD ms = (DWORD)((nanoseconds + 999999ULL) / 1000000ULL);
     Sleep(ms);
@@ -507,6 +517,7 @@ void netcrane_sleep_ns(uint64_t nanoseconds)
         req = rem;
     }
 #endif
+    netcrane_gc_leave_safe();
 }
 
 // ============================================================================
@@ -789,6 +800,399 @@ int32_t netcrane_fs_listdir(const uint8_t *path, int32_t path_len, uint8_t *out_
 }
 
 // ============================================================================
+// Portable OS Threading & Recursive Monitor Primitives
+// ============================================================================
+
+#if defined(_WIN32)
+typedef CRITICAL_SECTION nc_mutex_t;
+typedef CONDITION_VARIABLE nc_cond_t;
+
+static inline void nc_mutex_init(nc_mutex_t *m) { InitializeCriticalSection(m); }
+static inline void nc_mutex_destroy(nc_mutex_t *m) { DeleteCriticalSection(m); }
+static inline void nc_mutex_lock(nc_mutex_t *m) { EnterCriticalSection(m); }
+static inline void nc_mutex_unlock(nc_mutex_t *m) { LeaveCriticalSection(m); }
+static inline void nc_cond_init(nc_cond_t *c) { InitializeConditionVariable(c); }
+static inline void nc_cond_destroy(nc_cond_t *c) { (void)c; }
+static inline void nc_cond_signal(nc_cond_t *c) { WakeConditionVariable(c); }
+static inline void nc_cond_broadcast(nc_cond_t *c) { WakeAllConditionVariable(c); }
+static inline void nc_cond_wait(nc_cond_t *c, nc_mutex_t *m) { SleepConditionVariableCS(c, m, INFINITE); }
+static inline int nc_cond_timedwait_ms(nc_cond_t *c, nc_mutex_t *m, uint64_t deadline_ms)
+{
+    uint64_t now = (uint64_t)GetTickCount64();
+    if (now >= deadline_ms) return ETIMEDOUT;
+    uint64_t rem = deadline_ms - now;
+    DWORD wait_ms = rem > 0x7fffffffULL ? 0x7fffffffUL : (DWORD)rem;
+    return SleepConditionVariableCS(c, m, wait_ms) ? 0 : ETIMEDOUT;
+}
+static inline uint64_t nc_now_ms_for_wait(void) { return (uint64_t)GetTickCount64(); }
+#else
+typedef pthread_mutex_t nc_mutex_t;
+typedef pthread_cond_t nc_cond_t;
+
+static inline void nc_mutex_init(nc_mutex_t *m) { pthread_mutex_init(m, NULL); }
+static inline void nc_mutex_destroy(nc_mutex_t *m) { pthread_mutex_destroy(m); }
+static inline void nc_mutex_lock(nc_mutex_t *m) { pthread_mutex_lock(m); }
+static inline void nc_mutex_unlock(nc_mutex_t *m) { pthread_mutex_unlock(m); }
+static inline void nc_cond_init(nc_cond_t *c) { pthread_cond_init(c, NULL); }
+static inline void nc_cond_destroy(nc_cond_t *c) { pthread_cond_destroy(c); }
+static inline void nc_cond_signal(nc_cond_t *c) { pthread_cond_signal(c); }
+static inline void nc_cond_broadcast(nc_cond_t *c) { pthread_cond_broadcast(c); }
+static inline void nc_cond_wait(nc_cond_t *c, nc_mutex_t *m) { pthread_cond_wait(c, m); }
+static inline int nc_cond_timedwait_ts(nc_cond_t *c, nc_mutex_t *m, const struct timespec *abs_ts)
+{
+    int rc = pthread_cond_timedwait(c, m, abs_ts);
+    return rc == ETIMEDOUT ? ETIMEDOUT : 0;
+}
+static inline void nc_make_abs_deadline(int32_t timeout_ms, struct timespec *out)
+{
+    clock_gettime(CLOCK_REALTIME, out);
+    int64_t add_sec = (int64_t)timeout_ms / 1000;
+    int64_t add_ns = ((int64_t)timeout_ms % 1000) * 1000000LL;
+    out->tv_sec += (time_t)add_sec;
+    out->tv_nsec += (long)add_ns;
+    if (out->tv_nsec >= 1000000000L) {
+        out->tv_sec += 1;
+        out->tv_nsec -= 1000000000L;
+    }
+}
+#endif
+
+static volatile int32_t g_next_thread_id = 2;
+static NC_THREAD_LOCAL int32_t g_tls_thread_id = 0;
+
+int32_t netcrane_thread_current_id(void)
+{
+    int32_t id = g_tls_thread_id;
+    if (id == 0) {
+        id = __atomic_fetch_add(&g_next_thread_id, 1, __ATOMIC_RELAXED);
+        g_tls_thread_id = id;
+    }
+    return id;
+}
+
+typedef struct NcThreadCtx {
+    nc_mutex_t mu;
+    nc_cond_t cv;
+    void (*trampoline)(int64_t);
+    int64_t handle;
+    int32_t done;
+    volatile int32_t refcount;
+} NcThreadCtx;
+
+static void nc_thread_ctx_release(NcThreadCtx *ctx)
+{
+    if (__atomic_sub_fetch(&ctx->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
+        nc_cond_destroy(&ctx->cv);
+        nc_mutex_destroy(&ctx->mu);
+        free(ctx);
+    }
+}
+
+static void nc_thread_run_body(NcThreadCtx *ctx)
+{
+    g_tls_thread_id = __atomic_fetch_add(&g_next_thread_id, 1, __ATOMIC_RELAXED);
+    netcrane_gc_thread_attach();
+    ctx->trampoline(ctx->handle);
+    netcrane_gc_thread_detach();
+
+    nc_mutex_lock(&ctx->mu);
+    ctx->done = 1;
+    nc_cond_broadcast(&ctx->cv);
+    nc_mutex_unlock(&ctx->mu);
+
+    nc_thread_ctx_release(ctx);
+}
+
+#if defined(_WIN32)
+static unsigned __stdcall nc_win32_thread_proc(void *arg)
+{
+    nc_thread_run_body((NcThreadCtx *)arg);
+    return 0;
+}
+#else
+static void *nc_posix_thread_proc(void *arg)
+{
+    nc_thread_run_body((NcThreadCtx *)arg);
+    return NULL;
+}
+#endif
+
+int64_t netcrane_thread_start(void (*trampoline)(int64_t), int64_t handle)
+{
+    if (trampoline == NULL) return 0;
+    netcrane_gc_enable_multithreading();
+
+    NcThreadCtx *ctx = (NcThreadCtx *)calloc(1, sizeof(NcThreadCtx));
+    if (ctx == NULL) return 0;
+    nc_mutex_init(&ctx->mu);
+    nc_cond_init(&ctx->cv);
+    ctx->trampoline = trampoline;
+    ctx->handle = handle;
+    ctx->done = 0;
+    ctx->refcount = 2;
+
+#if defined(_WIN32)
+    uintptr_t h = _beginthreadex(NULL, 0, nc_win32_thread_proc, ctx, 0, NULL);
+    if (h == 0) {
+        nc_cond_destroy(&ctx->cv);
+        nc_mutex_destroy(&ctx->mu);
+        free(ctx);
+        return 0;
+    }
+    CloseHandle((HANDLE)h);
+#else
+    pthread_t pt;
+    if (pthread_create(&pt, NULL, nc_posix_thread_proc, ctx) != 0) {
+        nc_cond_destroy(&ctx->cv);
+        nc_mutex_destroy(&ctx->mu);
+        free(ctx);
+        return 0;
+    }
+    pthread_detach(pt);
+#endif
+    return (int64_t)(uintptr_t)ctx;
+}
+
+int32_t netcrane_thread_join(int64_t os_handle, int32_t timeout_ms)
+{
+    if (os_handle == 0) return 1;
+    NcThreadCtx *ctx = (NcThreadCtx *)(uintptr_t)os_handle;
+    nc_mutex_lock(&ctx->mu);
+    if (ctx->done) {
+        nc_mutex_unlock(&ctx->mu);
+        return 1;
+    }
+    if (timeout_ms == 0) {
+        nc_mutex_unlock(&ctx->mu);
+        return 0;
+    }
+    netcrane_gc_enter_safe();
+    if (timeout_ms < 0) {
+        while (!ctx->done) {
+            nc_cond_wait(&ctx->cv, &ctx->mu);
+        }
+    } else {
+#if defined(_WIN32)
+        uint64_t deadline = nc_now_ms_for_wait() + (uint64_t)timeout_ms;
+        while (!ctx->done) {
+            if (nc_cond_timedwait_ms(&ctx->cv, &ctx->mu, deadline) == ETIMEDOUT) break;
+        }
+#else
+        struct timespec abs_ts;
+        nc_make_abs_deadline(timeout_ms, &abs_ts);
+        while (!ctx->done) {
+            if (nc_cond_timedwait_ts(&ctx->cv, &ctx->mu, &abs_ts) == ETIMEDOUT) break;
+        }
+#endif
+    }
+    int32_t finished = ctx->done ? 1 : 0;
+    nc_mutex_unlock(&ctx->mu);
+    netcrane_gc_leave_safe();
+    return finished;
+}
+
+void netcrane_thread_close_handle(int64_t os_handle)
+{
+    if (os_handle == 0) return;
+    nc_thread_ctx_release((NcThreadCtx *)(uintptr_t)os_handle);
+}
+
+int32_t netcrane_thread_yield(void)
+{
+#if defined(_WIN32)
+    return SwitchToThread() ? 1 : 0;
+#else
+    return sched_yield() == 0 ? 1 : 0;
+#endif
+}
+
+typedef struct NcMonitor {
+    nc_mutex_t mu;
+    nc_cond_t lock_cv;
+    nc_cond_t wait_cv;
+    int32_t owner_tid;
+    int32_t recursion;
+} NcMonitor;
+
+int64_t netcrane_monitor_create(void)
+{
+    NcMonitor *m = (NcMonitor *)calloc(1, sizeof(NcMonitor));
+    if (m == NULL) return 0;
+    nc_mutex_init(&m->mu);
+    nc_cond_init(&m->lock_cv);
+    nc_cond_init(&m->wait_cv);
+    return (int64_t)(uintptr_t)m;
+}
+
+void netcrane_monitor_destroy(int64_t handle)
+{
+    if (handle == 0) return;
+    NcMonitor *m = (NcMonitor *)(uintptr_t)handle;
+    nc_cond_destroy(&m->wait_cv);
+    nc_cond_destroy(&m->lock_cv);
+    nc_mutex_destroy(&m->mu);
+    free(m);
+}
+
+int32_t netcrane_monitor_enter(int64_t handle, int32_t timeout_ms)
+{
+    if (handle == 0) return 0;
+    NcMonitor *m = (NcMonitor *)(uintptr_t)handle;
+    int32_t tid = netcrane_thread_current_id();
+
+    nc_mutex_lock(&m->mu);
+    if (m->owner_tid == tid) {
+        m->recursion++;
+        nc_mutex_unlock(&m->mu);
+        return 1;
+    }
+    if (m->owner_tid == 0) {
+        m->owner_tid = tid;
+        m->recursion = 1;
+        nc_mutex_unlock(&m->mu);
+        return 1;
+    }
+    if (timeout_ms == 0) {
+        nc_mutex_unlock(&m->mu);
+        return 0;
+    }
+
+    netcrane_gc_enter_safe();
+    if (timeout_ms < 0) {
+        while (m->owner_tid != 0) {
+            nc_cond_wait(&m->lock_cv, &m->mu);
+        }
+    } else {
+#if defined(_WIN32)
+        uint64_t deadline = nc_now_ms_for_wait() + (uint64_t)timeout_ms;
+        while (m->owner_tid != 0) {
+            if (nc_cond_timedwait_ms(&m->lock_cv, &m->mu, deadline) == ETIMEDOUT) break;
+        }
+#else
+        struct timespec abs_ts;
+        nc_make_abs_deadline(timeout_ms, &abs_ts);
+        while (m->owner_tid != 0) {
+            if (nc_cond_timedwait_ts(&m->lock_cv, &m->mu, &abs_ts) == ETIMEDOUT) break;
+        }
+#endif
+    }
+    int32_t acquired = 0;
+    if (m->owner_tid == 0) {
+        m->owner_tid = tid;
+        m->recursion = 1;
+        acquired = 1;
+    }
+    nc_mutex_unlock(&m->mu);
+    netcrane_gc_leave_safe();
+    return acquired;
+}
+
+int32_t netcrane_monitor_exit(int64_t handle)
+{
+    if (handle == 0) return 0;
+    NcMonitor *m = (NcMonitor *)(uintptr_t)handle;
+    int32_t tid = netcrane_thread_current_id();
+
+    nc_mutex_lock(&m->mu);
+    if (m->owner_tid != tid || m->recursion <= 0) {
+        nc_mutex_unlock(&m->mu);
+        return 0;
+    }
+    if (--m->recursion == 0) {
+        m->owner_tid = 0;
+        nc_cond_signal(&m->lock_cv);
+    }
+    nc_mutex_unlock(&m->mu);
+    return 1;
+}
+
+int32_t netcrane_monitor_is_entered(int64_t handle)
+{
+    if (handle == 0) return 0;
+    NcMonitor *m = (NcMonitor *)(uintptr_t)handle;
+    int32_t tid = netcrane_thread_current_id();
+
+    nc_mutex_lock(&m->mu);
+    int32_t entered = (m->owner_tid == tid && m->recursion > 0) ? 1 : 0;
+    nc_mutex_unlock(&m->mu);
+    return entered;
+}
+
+int32_t netcrane_monitor_wait(int64_t handle, int32_t timeout_ms)
+{
+    if (handle == 0) return -1;
+    NcMonitor *m = (NcMonitor *)(uintptr_t)handle;
+    int32_t tid = netcrane_thread_current_id();
+
+    nc_mutex_lock(&m->mu);
+    if (m->owner_tid != tid || m->recursion <= 0) {
+        nc_mutex_unlock(&m->mu);
+        return -1;
+    }
+    int32_t saved_rec = m->recursion;
+    m->owner_tid = 0;
+    m->recursion = 0;
+    nc_cond_signal(&m->lock_cv);
+
+    netcrane_gc_enter_safe();
+    int32_t pulsed = 0;
+    if (timeout_ms < 0) {
+        nc_cond_wait(&m->wait_cv, &m->mu);
+        pulsed = 1;
+    } else if (timeout_ms > 0) {
+#if defined(_WIN32)
+        uint64_t deadline = nc_now_ms_for_wait() + (uint64_t)timeout_ms;
+        pulsed = (nc_cond_timedwait_ms(&m->wait_cv, &m->mu, deadline) == 0) ? 1 : 0;
+#else
+        struct timespec abs_ts;
+        nc_make_abs_deadline(timeout_ms, &abs_ts);
+        pulsed = (nc_cond_timedwait_ts(&m->wait_cv, &m->mu, &abs_ts) == 0) ? 1 : 0;
+#endif
+    }
+    // Re-acquire monitor before returning to managed caller
+    while (m->owner_tid != 0) {
+        nc_cond_wait(&m->lock_cv, &m->mu);
+    }
+    m->owner_tid = tid;
+    m->recursion = saved_rec;
+    nc_mutex_unlock(&m->mu);
+    netcrane_gc_leave_safe();
+    return pulsed;
+}
+
+int32_t netcrane_monitor_pulse(int64_t handle)
+{
+    if (handle == 0) return 0;
+    NcMonitor *m = (NcMonitor *)(uintptr_t)handle;
+    int32_t tid = netcrane_thread_current_id();
+
+    nc_mutex_lock(&m->mu);
+    if (m->owner_tid != tid || m->recursion <= 0) {
+        nc_mutex_unlock(&m->mu);
+        return 0;
+    }
+    nc_cond_signal(&m->wait_cv);
+    nc_mutex_unlock(&m->mu);
+    return 1;
+}
+
+int32_t netcrane_monitor_pulse_all(int64_t handle)
+{
+    if (handle == 0) return 0;
+    NcMonitor *m = (NcMonitor *)(uintptr_t)handle;
+    int32_t tid = netcrane_thread_current_id();
+
+    nc_mutex_lock(&m->mu);
+    if (m->owner_tid != tid || m->recursion <= 0) {
+        nc_mutex_unlock(&m->mu);
+        return 0;
+    }
+    nc_cond_broadcast(&m->wait_cv);
+    nc_mutex_unlock(&m->mu);
+    return 1;
+}
+
+// ============================================================================
 // Native Entry Point
 // ============================================================================
 
@@ -797,6 +1201,7 @@ __attribute__((weak))
 #endif
 int main(int argc, char **argv)
 {
+    g_tls_thread_id = 1;
     g_argc = argc;
     g_argv = argv;
     int32_t rc = netcrane_managed_main();

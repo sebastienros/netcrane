@@ -16,6 +16,167 @@ public sealed partial class Thread : CriticalFinalizerObject
     private static Thread? s_current;
     private static AsyncLocal<IPrincipal?>? s_principal;
     private string? _name;
+#if NETCRANE
+    private static long s_tableLock;
+    private static long s_nextHandle;
+    private static ThreadNode? s_activeThreads;
+
+    private ThreadStart? _start;
+    private ParameterizedThreadStart? _paramStart;
+    private object? _parameter;
+    private long _osHandle;
+    private int _managedThreadId;
+    private int _state; // 0=Unstarted, 1=Running, 2=Stopped
+    private bool _isBackground;
+
+    private sealed class ThreadNode
+    {
+        public long Handle;
+        public Thread Thread;
+        public ThreadNode? Next;
+        public ThreadNode(long handle, Thread thread, ThreadNode? next)
+        {
+            Handle = handle;
+            Thread = thread;
+            Next = next;
+        }
+    }
+
+    private static long EnsureTableLock()
+    {
+        long h = Volatile.Read(ref s_tableLock);
+        if (h != 0) return h;
+        long created = System.Runtime.InteropServices.WebAssembly.NetCraneNative.MonitorCreate();
+        long prev = Interlocked.CompareExchange(ref s_tableLock, created, 0);
+        if (prev != 0)
+        {
+            System.Runtime.InteropServices.WebAssembly.NetCraneNative.MonitorDestroy(created);
+            return prev;
+        }
+        return created;
+    }
+
+    private static Thread GetOrCreateMainThread()
+    {
+        Thread? cur = Volatile.Read(ref s_current);
+        if (cur is not null) return cur;
+        var main = new Thread(currentReactor: true);
+        return Interlocked.CompareExchange(ref s_current, main, null) ?? main;
+    }
+
+    private static Thread? FindThreadByManagedId(int tid)
+    {
+        long lockH = Volatile.Read(ref s_tableLock);
+        if (lockH == 0) return null;
+        System.Runtime.InteropServices.WebAssembly.NetCraneNative.MonitorEnter(lockH, -1);
+        try
+        {
+            for (var n = s_activeThreads; n is not null; n = n.Next)
+            {
+                if (Volatile.Read(ref n.Thread._managedThreadId) == tid)
+                    return n.Thread;
+            }
+            return null;
+        }
+        finally
+        {
+            System.Runtime.InteropServices.WebAssembly.NetCraneNative.MonitorExit(lockH);
+        }
+    }
+
+    internal static void RunThreadByHandle(long handle)
+    {
+        long lockH = EnsureTableLock();
+        Thread? t = null;
+        System.Runtime.InteropServices.WebAssembly.NetCraneNative.MonitorEnter(lockH, -1);
+        try
+        {
+            for (var n = s_activeThreads; n is not null; n = n.Next)
+            {
+                if (n.Handle == handle)
+                {
+                    t = n.Thread;
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            System.Runtime.InteropServices.WebAssembly.NetCraneNative.MonitorExit(lockH);
+        }
+        if (t is null) return;
+
+        Volatile.Write(ref t._managedThreadId, Environment.CurrentManagedThreadId);
+        try
+        {
+            if (t._start is not null)
+                t._start();
+            else
+                t._paramStart?.Invoke(t._parameter);
+        }
+        finally
+        {
+            Volatile.Write(ref t._state, 2);
+            System.Runtime.InteropServices.WebAssembly.NetCraneNative.MonitorEnter(lockH, -1);
+            try
+            {
+                ThreadNode? prev = null;
+                for (var n = s_activeThreads; n is not null; n = n.Next)
+                {
+                    if (n.Handle == handle)
+                    {
+                        if (prev is null) s_activeThreads = n.Next;
+                        else prev.Next = n.Next;
+                        break;
+                    }
+                    prev = n;
+                }
+            }
+            finally
+            {
+                System.Runtime.InteropServices.WebAssembly.NetCraneNative.MonitorExit(lockH);
+            }
+        }
+    }
+
+    private Thread(bool currentReactor)
+    {
+        _managedThreadId = 1;
+        _state = 1;
+    }
+
+    public static Thread CurrentThread
+    {
+        [Intrinsic]
+        get
+        {
+            int tid = Environment.CurrentManagedThreadId;
+            if (tid == 1) return GetOrCreateMainThread();
+            return FindThreadByManagedId(tid) ?? GetOrCreateMainThread();
+        }
+    }
+
+    public int ManagedThreadId
+    {
+        [Intrinsic]
+        get
+        {
+            int id = Volatile.Read(ref _managedThreadId);
+            return id != 0 ? id : Environment.CurrentManagedThreadId;
+        }
+    }
+
+    public override int GetHashCode() => ManagedThreadId;
+    public bool IsAlive => Volatile.Read(ref _state) == 1;
+    public bool IsThreadPoolThread => false;
+    public ThreadState ThreadState => Volatile.Read(ref _state) switch
+    {
+        0 => ThreadState.Unstarted,
+        1 => ThreadState.Running,
+        _ => ThreadState.Stopped
+    };
+    public bool IsBackground { get => _isBackground; set => _isBackground = value; }
+#else
     private Thread(bool currentReactor) { }
     public static Thread CurrentThread
     {
@@ -32,6 +193,7 @@ public sealed partial class Thread : CriticalFinalizerObject
     public bool IsThreadPoolThread => false;
     public ThreadState ThreadState => ThreadState.Running;
     public bool IsBackground { get => false; set => throw Unsupported("background state"); }
+#endif
     public ThreadPriority Priority { get => throw Unsupported("priority"); set => throw Unsupported("priority"); }
     public string? Name { get => _name; set => _name = value; }
     public CultureInfo CurrentCulture { get => CultureInfo.CurrentCulture; set => CultureInfo.CurrentCulture = value; }
@@ -60,6 +222,101 @@ public sealed partial class Thread : CriticalFinalizerObject
     public static int GetDomainID() => 1;
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int GetCurrentProcessorId() => 0;
+#if NETCRANE
+    public Thread(ThreadStart start)
+    {
+        ArgumentNullException.ThrowIfNull(start);
+        _start = start;
+    }
+    public Thread(ParameterizedThreadStart start)
+    {
+        ArgumentNullException.ThrowIfNull(start);
+        _paramStart = start;
+    }
+    public Thread(ThreadStart start, int maxStackSize)
+    {
+        ArgumentNullException.ThrowIfNull(start);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxStackSize);
+        _start = start;
+    }
+    public Thread(ParameterizedThreadStart start, int maxStackSize)
+    {
+        ArgumentNullException.ThrowIfNull(start);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxStackSize);
+        _paramStart = start;
+    }
+    public void Start() => StartCore(null);
+    public void Start(object? parameter) => StartCore(parameter);
+
+    private void StartCore(object? parameter)
+    {
+        if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
+            throw new ThreadStateException("Thread is running or terminated; it cannot restart.");
+        _parameter = parameter;
+        long handle = Interlocked.Increment(ref s_nextHandle);
+        long lockH = EnsureTableLock();
+        System.Runtime.InteropServices.WebAssembly.NetCraneNative.MonitorEnter(lockH, -1);
+        try
+        {
+            s_activeThreads = new ThreadNode(handle, this, s_activeThreads);
+        }
+        finally
+        {
+            System.Runtime.InteropServices.WebAssembly.NetCraneNative.MonitorExit(lockH);
+        }
+        long osHandle = System.Runtime.InteropServices.WebAssembly.NetCraneNative.ThreadStartManaged(handle);
+        if (osHandle == 0)
+        {
+            Volatile.Write(ref _state, 2);
+            throw new OutOfMemoryException("Failed to create OS thread.");
+        }
+        Volatile.Write(ref _osHandle, osHandle);
+    }
+
+    public void Join() => Join(Timeout.Infinite);
+    public bool Join(TimeSpan timeout) => Join(WaitHandle.ToTimeoutMilliseconds(timeout));
+    public bool Join(int millisecondsTimeout)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(millisecondsTimeout, Timeout.Infinite);
+        if (Volatile.Read(ref _state) == 0)
+            throw new ThreadStateException("Thread has not been started.");
+        long osHandle = Volatile.Read(ref _osHandle);
+        if (osHandle == 0) return true;
+        bool finished = System.Runtime.InteropServices.WebAssembly.NetCraneNative.ThreadJoin(osHandle, millisecondsTimeout) != 0;
+        if (finished)
+        {
+            long prev = Interlocked.Exchange(ref _osHandle, 0);
+            if (prev != 0)
+                System.Runtime.InteropServices.WebAssembly.NetCraneNative.ThreadCloseHandle(prev);
+        }
+        return finished;
+    }
+
+    public static void Sleep(TimeSpan timeout) => Sleep(WaitHandle.ToTimeoutMilliseconds(timeout));
+    public static void Sleep(int millisecondsTimeout)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(millisecondsTimeout, Timeout.Infinite);
+        if (millisecondsTimeout == 0)
+        {
+            System.Runtime.InteropServices.WebAssembly.NetCraneNative.ThreadYield();
+            return;
+        }
+        if (millisecondsTimeout == Timeout.Infinite)
+        {
+            while (true)
+                System.Runtime.InteropServices.PlatformServices.BlockFor(60_000_000_000UL);
+        }
+        System.Runtime.InteropServices.PlatformServices.BlockFor((ulong)millisecondsTimeout * 1_000_000UL);
+    }
+
+    public static bool Yield() => System.Runtime.InteropServices.WebAssembly.NetCraneNative.ThreadYield() != 0;
+
+    public static void SpinWait(int iterations)
+    {
+        for (int i = 0; i < iterations; i++)
+            Interlocked.MemoryBarrier();
+    }
+#else
     public Thread(ThreadStart start) { ArgumentNullException.ThrowIfNull(start); throw Unsupported("creation"); }
     public Thread(ParameterizedThreadStart start) { ArgumentNullException.ThrowIfNull(start); throw Unsupported("creation"); }
     public Thread(ThreadStart start, int maxStackSize) { ArgumentNullException.ThrowIfNull(start); ArgumentOutOfRangeException.ThrowIfNegative(maxStackSize); throw Unsupported("creation"); }
@@ -94,6 +351,7 @@ public sealed partial class Thread : CriticalFinalizerObject
     public static void SpinWait(int iterations)
     {
     }
+#endif
     public void Interrupt() => throw Unsupported("interrupt");
     public void Abort() => throw Unsupported("abort");
     public void Abort(object? stateInfo) => throw Unsupported("abort");
