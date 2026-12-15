@@ -1249,8 +1249,8 @@ public sealed partial class MethodLowerer
                     uint nodeAddr = _fn.StackAddr(tg.EhNodeSlot);
                     uint envPtr = _fn.Call("netcrane_eh_push", true, nodeAddr)!.Value;
                     uint caught = OperatingSystem.IsWindows()
-                        ? _fn.Call("_setjmp", true, envPtr, _fn.Icon(NcirType.Ptr, 0))!.Value
-                        : _fn.Call("_setjmp", true, envPtr)!.Value;
+                        ? _fn.Call(CompilationContext.SetjmpSymbolName, true, envPtr, _fn.Icon(NcirType.Ptr, 0))!.Value
+                        : _fn.Call(CompilationContext.SetjmpSymbolName, true, envPtr)!.Value;
                     var bContinue = _fn.CreateBlock();
                     _fn.BrIf(caught, tg.DispatchBlock, bContinue);
                     _fn.SwitchToBlock(bContinue);
