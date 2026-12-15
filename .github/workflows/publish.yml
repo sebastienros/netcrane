@@ -336,6 +336,7 @@ jobs:
           fi
 
           gh release create "$tag" \
+            -R "${{ github.repository }}" \
             --title "$ver" \
             --generate-notes \
             "${extra_flags[@]}" \
