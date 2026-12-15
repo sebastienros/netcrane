@@ -562,4 +562,140 @@ public class EndToEndTests
             try { Directory.Delete(tmpDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void Vector128Simd_EndToEnd_ComputesFloatDoubleIntAndByteVectorsNatively()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"netcrane_e2e_simd_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string srcPath = Path.Combine(tmpDir, "SimdTest.cs");
+            string binPath = Path.Combine(tmpDir, OperatingSystem.IsWindows() ? "SimdTest.exe" : "SimdTest");
+            File.WriteAllText(srcPath, """
+                using System;
+                using System.Runtime.Intrinsics;
+
+                class Program
+                {
+                    static int Main()
+                    {
+                        bool accel = Vector128.IsHardwareAccelerated;
+                        bool fSup = Vector128<float>.IsSupported;
+                        int fCount = Vector128<float>.Count;
+
+                        // Float32x4 FMA-style array loop + Dot + Min/Max/Abs/Sqrt
+                        float[] a = { 1f, -2f, 3f, -4f, 5f, 6f, 7f, 8f };
+                        float[] b = { 2f, 3f, 4f, 5f, 1f, 2f, 3f, 4f };
+                        float[] dst = new float[8];
+                        var vScale = Vector128.Create(2.0f);
+                        for (int i = 0; i < 8; i += 4)
+                        {
+                            var va = Vector128.LoadUnsafe(ref a[0], (nuint)i);
+                            var vb = Vector128.LoadUnsafe(ref b[0], (nuint)i);
+                            var vr = Vector128.Add(Vector128.Multiply(Vector128.Abs(va), vScale), vb);
+                            Vector128.StoreUnsafe(vr, ref dst[0], (nuint)i);
+                        }
+                        // dst = { 4, 7, 10, 13, 11, 14, 17, 20 }, sum = 96
+                        float sumDst = Vector128.Sum(Vector128.LoadUnsafe(ref dst[0], 0)) +
+                                       Vector128.Sum(Vector128.LoadUnsafe(ref dst[0], 4));
+
+                        float dotF = Vector128.Dot(Vector128.Create(1f, 2f, 3f, 4f), Vector128.Create(5f, 6f, 7f, 8f));
+                        // 5 + 12 + 21 + 32 = 70
+
+                        var sqrtV = Vector128.Sqrt(Vector128.Create(4.0, 9.0));
+                        double sqrtSum = Vector128.Sum(sqrtV); // 2 + 3 = 5
+
+                        // Int32x4 arithmetic, comparisons, ConditionalSelect, bitmask
+                        var i1 = Vector128.Create(10, 20, 30, 40);
+                        var i2 = Vector128.Create(15, 10, 30, 50);
+                        var iMin = Vector128.Min(i1, i2); // 10, 10, 30, 40 -> sum 90
+                        var iMax = Vector128.Max(i1, i2); // 15, 20, 30, 50 -> sum 115
+                        var gtMask = Vector128.GreaterThan(i1, i2); // [0, -1, 0, 0] -> bitmask 0b0010 = 2
+                        uint gtBits = Vector128.ExtractMostSignificantBits(gtMask);
+                        var sel = Vector128.ConditionalSelect(gtMask, i1, i2); // [15, 20, 30, 50] -> sum 115
+
+                        // Byte16 equality + bitmask
+                        var b1 = Vector128.Create((byte)7);
+                        var b2 = Vector128.Create((byte)7);
+                        bool eqAll = b1 == b2;
+                        uint eqBits = Vector128.ExtractMostSignificantBits(Vector128.Equals(b1, b2)); // 0xFFFF = 65535
+
+                        Console.WriteLine($"accel={accel},sup={fSup},cnt={fCount},sumDst={(int)sumDst},dot={(int)dotF},sqrt={(int)sqrtSum}");
+                        Console.WriteLine($"imin={Vector128.Sum(iMin)},imax={Vector128.Sum(iMax)},gtBits={gtBits},sel={Vector128.Sum(sel)},eqAll={eqAll},eqBits={eqBits}");
+                        return 0;
+                    }
+                }
+                """);
+
+            string cli = ResolveCliPath(FindRepoRoot());
+            var (crc, cstdout, cstderr) = Run(cli, srcPath, "--gc", "netwasm", "-o", binPath);
+            Assert.True(crc == 0, $"Compile failed ({crc}):\n{cstdout}\n{cstderr}");
+
+            var (rc, stdout, stderr) = Run(binPath);
+            Assert.True(rc == 0, $"Run failed ({rc}):\n{stdout}\n{stderr}");
+            Assert.Contains("accel=True,sup=True,cnt=4,sumDst=96,dot=70,sqrt=5", stdout);
+            Assert.Contains("imin=90,imax=115,gtBits=2,sel=115,eqAll=True,eqBits=65535", stdout);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void UpstreamSystemLinq_ViaDepsJson_CompilesAndRunsNatively()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"netcrane_e2e_linq_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string csprojPath = Path.Combine(tmpDir, "LinqApp.csproj");
+            string srcPath = Path.Combine(tmpDir, "Program.cs");
+            string binPath = Path.Combine(tmpDir, OperatingSystem.IsWindows() ? "LinqApp.exe" : "LinqApp");
+
+            File.WriteAllText(csprojPath, """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <Nullable>enable</Nullable>
+                  </PropertyGroup>
+                </Project>
+                """);
+
+            File.WriteAllText(srcPath, """
+                using System;
+                using System.Linq;
+
+                class Program
+                {
+                    static int Main()
+                    {
+                        var top5 = Enumerable.Range(1, 20)
+                            .Where(x => x % 2 == 0)
+                            .Select(x => x * x)
+                            .OrderByDescending(x => x)
+                            .Take(5)
+                            .ToArray();
+                        int evenCount = top5.Count(x => x >= 200);
+                        Console.WriteLine("top5=" + string.Join(",", top5) + ",sum=" + top5.Sum() + ",ge200=" + evenCount);
+                        return 0;
+                    }
+                }
+                """);
+
+            string cli = ResolveCliPath(FindRepoRoot());
+            var (crc, cstdout, cstderr) = Run(cli, csprojPath, "--gc", "netwasmgen", "-o", binPath);
+            Assert.True(crc == 0, $"Compile failed ({crc}):\n{cstdout}\n{cstderr}");
+
+            var (rc, stdout, stderr) = Run(binPath);
+            Assert.True(rc == 0, $"Run failed ({rc}):\n{stdout}\n{stderr}");
+            Assert.Contains("top5=400,324,256,196,144,sum=1320,ge200=3", stdout);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
 }

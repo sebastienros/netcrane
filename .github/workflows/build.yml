@@ -106,3 +106,13 @@ jobs:
 
       - name: Run unit and end-to-end tests
         run: dotnet test NetCrane.sln -c Release --no-build --verbosity normal
+
+      - name: Verify ELF hardening and default stripping (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash ./scripts/checksec.sh
+
+      - name: Enforce binary-size regression budgets (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash ./scripts/size-check.sh

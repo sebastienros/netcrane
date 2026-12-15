@@ -140,6 +140,10 @@ public static class InlineIntrinsics
             if (name == "Compare" && target.ParamTypes.Length == 2) return true;
         }
 
+        // 11. Hardware Cranelift v128 SIMD (Vector128 / Vector128<T>)
+        if (Vector128Intrinsics.CanHandle(target))
+            return true;
+
         return false;
     }
 
@@ -507,6 +511,12 @@ public static class InlineIntrinsics
             uint gt = fn.ICmp(unsigned ? "ugt" : "sgt", args[0], args[1]);
             uint lt = fn.ICmp(unsigned ? "ult" : "slt", args[0], args[1]);
             return fn.BinOp("i_sub", gt, lt);
+        }
+
+        // 11. Hardware Cranelift v128 SIMD (Vector128 / Vector128<T>)
+        if (Vector128Intrinsics.CanHandle(target))
+        {
+            return Vector128Intrinsics.Emit(ctx, fn, target, args, sretAddr);
         }
 
         throw new InvalidOperationException($"InlineIntrinsics mismatch for {target}");

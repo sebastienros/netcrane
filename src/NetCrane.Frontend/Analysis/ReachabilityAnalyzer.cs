@@ -63,6 +63,8 @@ public sealed class ReachabilityAnalyzer
     private bool _needsRuntimeTypeObjects;
     private bool _entryPointUsesArgs;
     private bool _needsStackTraces;
+    private bool _exceptionToStringReachable;
+    private bool _userHasCatchHandler;
     private bool _isMultithreaded;
 
     private readonly Queue<MethodDesc> _methodWorklist = new();
@@ -307,11 +309,15 @@ public sealed class ReachabilityAnalyzer
         string declName = m.DeclaringType is DefinedTypeDesc mdt ? mdt.BaseFullName : m.DeclaringType.FullName;
         if (!_needsStackTraces)
         {
-            if ((declName == "System.Exception" && m.Name is "get_StackTrace" or "get_CapturedStackTrace" or "ToString") ||
-                (declName == "System.Environment" && m.Name == "get_StackTrace") ||
+            if ((declName == "System.Environment" && m.Name == "get_StackTrace") ||
                 declName == "System.Diagnostics.StackTrace")
             {
                 _needsStackTraces = true;
+            }
+            else if (declName == "System.Exception" && m.Name == "ToString")
+            {
+                _exceptionToStringReachable = true;
+                if (_userHasCatchHandler) _needsStackTraces = true;
             }
         }
         if (!_isMultithreaded && declName == "System.Threading.Thread" && m.Name is "Start" or "StartCore")
@@ -380,14 +386,36 @@ public sealed class ReachabilityAnalyzer
             {
                 return _u.ResolveVirtualMethod(_u.ArrayType, vcall);
             }
-            // Generic array interface helpers in NetWasm.CoreLib (SZGenericArrayEnumerator / Array generic methods)
-            // Check System.Array for matching method or System.SZArrayHelper
-            var szHelper = _u.TryResolveCoreType("System.SZArrayHelper");
-            if (szHelper is not null)
+            // Generic array interface helpers in NetWasm.CoreLib (System.Collections.Generic.SZArrayHelper)
+            if (vcall.DeclaringType is DefinedTypeDesc ifaceDt && ifaceDt.TypeArgs.Length == 1 &&
+                ifaceDt.BaseFullName is "System.Collections.Generic.IEnumerable`1"
+                    or "System.Collections.Generic.ICollection`1"
+                    or "System.Collections.Generic.IList`1"
+                    or "System.Collections.Generic.IReadOnlyCollection`1"
+                    or "System.Collections.Generic.IReadOnlyList`1")
             {
-                var helperMethod = _u.GetDeclaredMethods(szHelper).FirstOrDefault(m =>
-                    m.Name == vcall.Name || m.Name.EndsWith("." + vcall.Name, StringComparison.Ordinal));
-                if (helperMethod is not null) return helperMethod;
+                var szHelper = _u.TryResolveCoreType("System.Collections.Generic.SZArrayHelper");
+                if (szHelper is not null)
+                {
+                    string helperName = vcall.Name switch
+                    {
+                        "get_Count" => "GetCount",
+                        "get_IsReadOnly" => "GetIsReadOnly",
+                        "get_Item" => "GetItem",
+                        "set_Item" => "SetItem",
+                        _ => vcall.Name
+                    };
+                    var szReader = szHelper.Assembly.Reader;
+                    foreach (var mh in szHelper.GetTypeDefinition().GetMethods())
+                    {
+                        var md = szReader.GetMethodDefinition(mh);
+                        if (md.GetGenericParameters().Count != 1) continue;
+                        if (szReader.GetString(md.Name) != helperName) continue;
+                        var inst = _u.GetMethod(szHelper, mh, new[] { ifaceDt.TypeArgs[0] });
+                        if (inst.ParamTypes.Length == vcall.ParamTypes.Length + 1)
+                            return inst;
+                    }
+                }
             }
             var arrResolved = _u.ResolveVirtualMethod(_u.ArrayType, vcall);
             if (arrResolved is not null && !arrResolved.IsAbstract) return arrResolved;
@@ -458,10 +486,16 @@ public sealed class ReachabilityAnalyzer
             {
                 var catchTy = _u.ResolveTypeEntity(method.Assembly, eh.CatchType, ctx);
                 MarkTypeReachable(catchTy);
+                if (method.Assembly != _u.CoreLib)
+                {
+                    _userHasCatchHandler = true;
+                    if (_exceptionToStringReachable) _needsStackTraces = true;
+                }
             }
         }
 
         TypeDesc? constrainedType = null;
+        string callerDeclName = method.DeclaringType is DefinedTypeDesc callerDt ? callerDt.BaseFullName : method.DeclaringType.FullName;
 
         for (int i = 0; i < insts.Count; i++)
         {
@@ -486,7 +520,7 @@ public sealed class ReachabilityAnalyzer
                     var target = _u.ResolveMethodEntity(method.Assembly, h, ctx);
                     if (constrainedType is null)
                     {
-                        if (CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _layout, _gc, target, out _))
+                        if (CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _layout, _gc, target, out _, method))
                             break;
                         if (CompileTimeConstants.TryEvalConstantStringCall(_u, _layout, _gc, target, out string constStr))
                         {
@@ -494,6 +528,7 @@ public sealed class ReachabilityAnalyzer
                             break;
                         }
                     }
+                    CheckExplicitStackTraceCall(callerDeclName, target);
                     if (constrainedType is not null && !target.HasThis && constrainedType is DefinedTypeDesc scdt)
                     {
                         var direct = _u.ResolveVirtualMethod(scdt, target);
@@ -513,7 +548,7 @@ public sealed class ReachabilityAnalyzer
                     var target = _u.ResolveMethodEntity(method.Assembly, h, ctx);
                     if (constrainedType is null)
                     {
-                        if (CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _layout, _gc, target, out _))
+                        if (CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _layout, _gc, target, out _, method))
                             break;
                         if (CompileTimeConstants.TryEvalConstantStringCall(_u, _layout, _gc, target, out string constStr))
                         {
@@ -521,6 +556,7 @@ public sealed class ReachabilityAnalyzer
                             break;
                         }
                     }
+                    CheckExplicitStackTraceCall(callerDeclName, target);
                     if (constrainedType is not null)
                     {
                         if (!target.HasThis && constrainedType is DefinedTypeDesc scdt)
@@ -1014,10 +1050,22 @@ public sealed class ReachabilityAnalyzer
             return true;
         if (decl == "System.Collections.Generic.WasmSimdSort" && method.Name == "TrySort")
             return true;
-        if (decl is "System.Runtime.Intrinsics.Vector64" or "System.Runtime.Intrinsics.Vector128"
+        if (Lowering.Vector128Intrinsics.CanHandle(method))
+            return true;
+        if (decl is "System.Runtime.Intrinsics.Vector64"
                 or "System.Runtime.Intrinsics.Vector256" or "System.Runtime.Intrinsics.Vector512"
                 or "System.Numerics.Vector" && method.Name == "get_IsHardwareAccelerated")
             return true;
         return false;
+    }
+
+    private void CheckExplicitStackTraceCall(string callerDeclName, MethodDesc target)
+    {
+        if (_needsStackTraces || callerDeclName == "System.Exception") return;
+        string tDecl = target.DeclaringType is DefinedTypeDesc tdt ? tdt.BaseFullName : target.DeclaringType.FullName;
+        if (tDecl == "System.Exception" && target.Name is "get_StackTrace" or "get_CapturedStackTrace" or "ToString")
+        {
+            _needsStackTraces = true;
+        }
     }
 }

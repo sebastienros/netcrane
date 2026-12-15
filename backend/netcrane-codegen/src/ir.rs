@@ -31,6 +31,7 @@ pub enum NcirType {
     F32,
     F64,
     Ptr,
+    V128,
 }
 
 #[derive(Debug, Deserialize)]
@@ -222,6 +223,32 @@ pub enum NcirInst {
     Fence,
     AtomicLoad { dst: u32, ty: NcirType, addr: u32 },
     AtomicStore { val: u32, ty: NcirType, addr: u32 },
+
+    // 128-bit SIMD (lane: 0=i8x16, 1=i16x8, 2=i32x4, 3=i64x2, 4=f32x4, 5=f64x2)
+    VLoad { dst: u32, lane: u8, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    VStore { val: u32, addr: u32, #[serde(default)] offset: i32, #[serde(default)] flags: u8 },
+    VSplat { dst: u32, lane: u8, src: u32 },
+    VAdd { dst: u32, lane: u8, a: u32, b: u32 },
+    VSub { dst: u32, lane: u8, a: u32, b: u32 },
+    VMul { dst: u32, lane: u8, a: u32, b: u32 },
+    VDiv { dst: u32, lane: u8, a: u32, b: u32 },
+    VNeg { dst: u32, lane: u8, a: u32 },
+    VAbs { dst: u32, lane: u8, a: u32 },
+    VSqrt { dst: u32, lane: u8, a: u32 },
+    VBand { dst: u32, a: u32, b: u32 },
+    VBor { dst: u32, a: u32, b: u32 },
+    VBxor { dst: u32, a: u32, b: u32 },
+    VBnot { dst: u32, a: u32 },
+    VMin { dst: u32, lane: u8, signed: u8, a: u32, b: u32 },
+    VMax { dst: u32, lane: u8, signed: u8, a: u32, b: u32 },
+    VCmp { dst: u32, lane: u8, cc: u8, a: u32, b: u32 },
+    VBitselect { dst: u32, cond: u32, a: u32, b: u32 },
+    VExtractLane { dst: u32, lane: u8, vec: u32, idx: u8 },
+    VInsertLane { dst: u32, lane: u8, vec: u32, val: u32, idx: u8 },
+    VBitmask { dst: u32, lane: u8, vec: u32 },
+    VAllTrue { dst: u32, lane: u8, vec: u32 },
+    VAnyTrue { dst: u32, vec: u32 },
+    VBitcast { dst: u32, lane: u8, src: u32 },
 
     // Terminators
     Jump { target: u32 },

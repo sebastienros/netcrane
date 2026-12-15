@@ -679,9 +679,24 @@ public static class IntrinsicLowerer
             return;
         }
 
+        if (Vector128Intrinsics.CanHandle(method))
+        {
+            int argCount = method.ParamTypes.Length;
+            var args = new uint[argCount];
+            for (int i = 0; i < argCount; i++) args[i] = fn.UseVar(pVars[i]);
+            uint? sretAddr = method.ReturnType.IsStruct ? fn.UseVar(pVars[^1]) : null;
+            uint? rv = Vector128Intrinsics.Emit(ctx, fn, method, args, sretAddr);
+            if (method.ReturnType.Primitive == PrimitiveKind.Void || method.ReturnType.IsStruct)
+                fn.Return();
+            else
+                fn.Return(rv!.Value);
+            ctx.Module.Functions.Add(fn);
+            return;
+        }
+
         if ((decl == "System.Runtime.Intrinsics.Wasm.PackedSimd" && name == "get_IsSupported") ||
             (decl == "System.Collections.Generic.WasmSimdSort" && name == "TrySort") ||
-            (decl is "System.Runtime.Intrinsics.Vector64" or "System.Runtime.Intrinsics.Vector128"
+            (decl is "System.Runtime.Intrinsics.Vector64"
                 or "System.Runtime.Intrinsics.Vector256" or "System.Runtime.Intrinsics.Vector512"
                 or "System.Numerics.Vector" && name == "get_IsHardwareAccelerated"))
         {

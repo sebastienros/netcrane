@@ -60,14 +60,39 @@ public static class CompileTimeConstants
         TargetLayoutEngine layout,
         GcKind gc,
         MethodDesc target,
-        out long value)
+        out long value,
+        MethodDesc? caller = null)
     {
         value = 0;
         if (target.HasThis || target.ParamTypes.Length != 0) return false;
         string decl = target.DeclaringType is DefinedTypeDesc dt ? dt.BaseFullName : target.DeclaringType.FullName;
         string name = target.Name;
 
-        // 1. All hardware SIMD intrinsics (Wasm PackedSimd, X86, Arm, Vector64/128/256/512) -> false on native scalar path
+        // 1. Hardware SIMD intrinsics: Vector128 is lowered directly to Cranelift v128 (SSE2+ / NEON);
+        //    platform-specific X86/Arm/Wasm and Vector64/256/512/Vector<T> fold to false.
+        if (decl == "System.Runtime.Intrinsics.Vector128`1" &&
+            target.DeclaringType is DefinedTypeDesc v128Dt && v128Dt.TypeArgs.Length == 1)
+        {
+            if (name == "get_IsSupported")
+            {
+                value = Lowering.Vector128Intrinsics.TryGetLane(v128Dt.TypeArgs[0], out _, out _, out _, out _) ? 1 : 0;
+                return true;
+            }
+            if (name == "get_Count" &&
+                Lowering.Vector128Intrinsics.TryGetLane(v128Dt.TypeArgs[0], out _, out _, out _, out int laneCount))
+            {
+                value = laneCount;
+                return true;
+            }
+        }
+        if (decl == "System.Runtime.Intrinsics.Vector128" && name == "get_IsHardwareAccelerated")
+        {
+            // CoreLib internal text/span helpers guard Sse2/AdvSimd/PackedSimd loops with Vector128.IsHardwareAccelerated
+            // and throw PlatformNotSupportedException if none of those ISA-specific classes are enabled.
+            // User assemblies and libraries get true (1), backed directly by Cranelift v128 SIMD.
+            value = caller is not null && caller.Assembly == u.CoreLib ? 0 : 1;
+            return true;
+        }
         if (name == "get_IsSupported" &&
             (decl.StartsWith("System.Runtime.Intrinsics.", StringComparison.Ordinal) ||
              decl == "System.Numerics.Vector`1"))
@@ -76,7 +101,7 @@ public static class CompileTimeConstants
             return true;
         }
         if (name == "get_IsHardwareAccelerated" &&
-            (decl is "System.Runtime.Intrinsics.Vector64" or "System.Runtime.Intrinsics.Vector128"
+            (decl is "System.Runtime.Intrinsics.Vector64"
                 or "System.Runtime.Intrinsics.Vector256" or "System.Runtime.Intrinsics.Vector512"
                 or "System.Numerics.Vector"))
         {
@@ -137,7 +162,9 @@ public static class CompileTimeConstants
         }
         if (decl == "System.SR" && name is "UsingResourceKeys" or "GetUsingResourceKeysSwitchValue")
         {
-            value = 0;
+            // NetWasm.CoreLib embeds literal strings directly when UsingResourceKeys()==false (0);
+            // upstream pure-IL framework assemblies (System.Linq, etc.) use ResourceManager unless UsingResourceKeys()==true (1).
+            value = target.Assembly == u.CoreLib ? 0 : 1;
             return true;
         }
         if (decl == "System.Runtime.InteropServices.ProgramSidecars" && name == "get_TypeNamesSupported")
@@ -267,6 +294,11 @@ public static class CompileTimeConstants
         string name = target.Name;
 
         if (decl == "System.Collections.Generic.WasmSimdSort" && name == "TrySort")
+        {
+            result = ConstVal.FromBool(false);
+            return true;
+        }
+        if (decl == "System.Diagnostics.Tracing.EventSource" && name == "IsEnabled")
         {
             result = ConstVal.FromBool(false);
             return true;
@@ -664,7 +696,7 @@ public static class CompileTimeConstants
 
                         if (target.ReturnType.Primitive != PrimitiveKind.Void)
                         {
-                            if (TryEvalZeroArgConstantCall(u, layout, gc, target, out long cv))
+                            if (TryEvalZeroArgConstantCall(u, layout, gc, target, out long cv, method))
                                 stack.Add(ConstVal.FromInt(cv));
                             else if (TryEvalTypeQueryCall(u, target, thisV, args, out var tv))
                                 stack.Add(tv);

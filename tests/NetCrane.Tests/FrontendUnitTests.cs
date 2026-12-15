@@ -757,4 +757,45 @@ public class FrontendUnitTests
         Assert.False(ctx.CanonicalGenerics.TryGetGroup(intGet, out _));
         Assert.Contains(ctx.Module.Functions, f => f.Name == intGet.SymbolName);
     }
+
+    internal static float Vector128SimdEntry(float[] a, float[] b, float scale)
+    {
+        if (!System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated)
+            return -1f;
+        var va = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref a[0]);
+        var vb = System.Runtime.Intrinsics.Vector128.LoadUnsafe(ref b[0]);
+        var vs = System.Runtime.Intrinsics.Vector128.Create(scale);
+        var vc = (va * vs) + vb;
+        var mask = System.Runtime.Intrinsics.Vector128.GreaterThan(vc, vb);
+        uint bits = System.Runtime.Intrinsics.Vector128.ExtractMostSignificantBits(mask);
+        return System.Runtime.Intrinsics.Vector128.Sum(vc) + bits;
+    }
+
+    [Fact]
+    public void HardwareSimdVector128_EmitsNativeCraneliftV128Ops()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(Vector128SimdEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        var entryFn = ctx.Module.Functions.Single(f => f.Name == entry.SymbolName);
+        var insts = entryFn.Blocks.SelectMany(b => b.Insts).ToList();
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VLoad);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VSplat);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VMul);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VAdd);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VCmp);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VBitmask);
+        Assert.Contains(insts, ins => ins.Op == NcirOp.VExtractLane);
+    }
 }

@@ -733,7 +733,7 @@ public static class CanonicalGenericsPass
                     // Constant-folded calls: only share if ALL members fold to the exact same value
                     long cv0 = 0;
                     string cs0 = "";
-                    bool zeroFold0 = constrainedTypes[0] is null && CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, gc, t0, out cv0);
+                    bool zeroFold0 = constrainedTypes[0] is null && CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, gc, t0, out cv0, rep);
                     bool strFold0 = constrainedTypes[0] is null && CompileTimeConstants.TryEvalConstantStringCall(u, layout, gc, t0, out cs0);
                     if (zeroFold0 || strFold0)
                     {
@@ -742,7 +742,7 @@ public static class CanonicalGenericsPass
                             var ti = u.ResolveMethodEntity(rep.Assembly, h, genCtxs[i]);
                             if (zeroFold0)
                             {
-                                if (constrainedTypes[i] is not null || !CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, gc, ti, out long cvi) || cvi != cv0)
+                                if (constrainedTypes[i] is not null || !CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, gc, ti, out long cvi, members[i]) || cvi != cv0)
                                     return false;
                             }
                             else

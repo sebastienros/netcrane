@@ -2975,7 +2975,7 @@ public sealed partial class MethodLowerer
             case IlOpCode.Callvirt:
             {
                 var target = _u.ResolveMethodEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-                if (constrainedType is null && CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _ctx.Layout, _ctx.Gc, target, out long constVal))
+                if (constrainedType is null && CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _ctx.Layout, _ctx.Gc, target, out long constVal, _method))
                 {
                     stack.Add(new(_fn.Icon(NcirType.I32, constVal), target.ReturnType, ConstInt: constVal));
                     break;
