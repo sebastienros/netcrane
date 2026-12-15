@@ -202,6 +202,10 @@ public static class CompilerDriver
             UseShellExecute = false
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
+        if (string.Equals(exe, "dotnet", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.Environment.Remove("Platform");
+        }
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {label} ({exe})");
         string stdout = proc.StandardOutput.ReadToEnd();

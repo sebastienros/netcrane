@@ -165,6 +165,8 @@ jobs:
             Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
             $env:PATH = "$llvmBin;$env:PATH"
           }
+          # Clear MSVC Platform=x64/arm64 so MSBuild uses default AnyCPU output paths
+          Add-Content -Path $env:GITHUB_ENV -Value "Platform="
           clang --version
           clang -dumpmachine
 
