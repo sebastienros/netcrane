@@ -92,19 +92,15 @@ jobs:
         run: bash ./runtime/build-runtime.sh
 
       - name: Build NetWasm.CoreLib
-        shell: bash
         run: dotnet build corelib/NetWasm.CoreLib/NetWasm.CoreLib.csproj -c Release
 
       - name: Test and build Rust Cranelift backend
-        shell: bash
         run: |
           cargo test --manifest-path backend/netcrane-codegen/Cargo.toml
           cargo build --release --manifest-path backend/netcrane-codegen/Cargo.toml
 
       - name: Build NetCrane solution
-        shell: bash
         run: dotnet build NetCrane.sln -c Release
 
       - name: Run unit and end-to-end tests
-        shell: bash
         run: dotnet test NetCrane.sln -c Release --no-build --verbosity normal

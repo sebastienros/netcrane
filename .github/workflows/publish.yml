@@ -183,30 +183,15 @@ jobs:
         run: bash ./runtime/build-runtime.sh
 
       - name: Build NetWasm.CoreLib
-        shell: bash
         run: dotnet build corelib/NetWasm.CoreLib/NetWasm.CoreLib.csproj -c Release
 
       - name: Test and build Rust Cranelift backend
-        shell: bash
         run: |
           cargo test --manifest-path backend/netcrane-codegen/Cargo.toml
           cargo build --release --manifest-path backend/netcrane-codegen/Cargo.toml
 
       - name: Publish self-contained NetCrane CLI
-        shell: bash
-        run: |
-          dotnet publish src/NetCrane.Cli/NetCrane.Cli.csproj \
-            -c Release \
-            -r "${{ matrix.rid }}" \
-            --self-contained true \
-            -p:PublishSingleFile=true \
-            -p:IncludeNativeLibrariesForSelfExtract=true \
-            -p:DebugType=none \
-            -p:DebugSymbols=false \
-            -p:Version="${{ needs.validate.outputs.asm_version }}" \
-            -p:InformationalVersion="${{ needs.validate.outputs.version }}" \
-            -p:IncludeSourceRevisionInInformationalVersion=false \
-            -o staging/cli
+        run: dotnet publish src/NetCrane.Cli/NetCrane.Cli.csproj -c Release -r "${{ matrix.rid }}" --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:DebugSymbols=false -p:Version="${{ needs.validate.outputs.asm_version }}" -p:InformationalVersion="${{ needs.validate.outputs.version }}" -p:IncludeSourceRevisionInInformationalVersion=false -o staging/cli
 
       - name: Assemble portable release bundle
         shell: bash
@@ -233,16 +218,15 @@ jobs:
 
           cp LICENSE THIRD-PARTY-NOTICES.TXT README.md "$bundle/"
 
-      - name: Smoke test packaged release bundle
+      - name: Smoke test packaged release bundle (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           ver="${{ needs.validate.outputs.version }}"
           rid="${{ matrix.rid }}"
-          exe="${{ matrix.exe_ext }}"
-          repo_dir="$(pwd -W 2>/dev/null || pwd)"
-          bundle="${repo_dir}/dist/netcrane-${ver}-${rid}"
-          sample="${repo_dir}/samples/HelloWorld/Program.cs"
+          bundle="$(pwd)/dist/netcrane-${ver}-${rid}"
+          sample="$(pwd)/samples/HelloWorld/Program.cs"
 
           # Run from temp dir to verify zero dependency on repository layout
           smoke_dir="${RUNNER_TEMP}/netcrane-smoke"
@@ -250,12 +234,40 @@ jobs:
           mkdir -p "$smoke_dir"
           cd "$smoke_dir"
 
-          "$bundle/netcrane${exe}" --version
-          "$bundle/netcrane${exe}" "$sample" --gc netwasmgen -o "./hello${exe}" -v
-          output="$("./hello${exe}" arg1 arg2)"
+          "$bundle/netcrane" --version
+          "$bundle/netcrane" "$sample" --gc netwasmgen -o "./hello" -v
+          output="$("./hello" arg1 arg2)"
           echo "$output"
           echo "$output" | grep -q "Hello from NetCrane (IL -> Cranelift -> Native)!"
           echo "$output" | grep -q "Sum 1..100 = 5050"
+
+      - name: Smoke test packaged release bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ needs.validate.outputs.version }}"
+          $rid = "${{ matrix.rid }}"
+          $bundle = Join-Path (Get-Location) "dist\netcrane-$ver-$rid"
+          $sample = Join-Path (Get-Location) "samples\HelloWorld\Program.cs"
+
+          $smokeDir = Join-Path $env:RUNNER_TEMP "netcrane-smoke"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          Push-Location $smokeDir
+          try {
+            & (Join-Path $bundle "netcrane.exe") --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & (Join-Path $bundle "netcrane.exe") $sample --gc netwasmgen -o ".\hello.exe" -v
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $output = (& ".\hello.exe" arg1 arg2) -join "`n"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host $output
+            if ($output -notmatch "Hello from NetCrane") { throw "Missing greeting in output" }
+            if ($output -notmatch "Sum 1\.\.100 = 5050") { throw "Missing sum in output" }
+          } finally {
+            Pop-Location
+          }
 
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'
