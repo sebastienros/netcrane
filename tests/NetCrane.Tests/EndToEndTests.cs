@@ -401,4 +401,165 @@ public class EndToEndTests
             try { Directory.Delete(tmpDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void CanonicalSharedGenerics_EndToEnd_WorksForTypeofArraysCastsStaticFieldsAndSubclasses()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"netcrane_e2e_canon_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string srcPath = Path.Combine(tmpDir, "CanonTest.cs");
+            string binPath = Path.Combine(tmpDir, OperatingSystem.IsWindows() ? "CanonTest.exe" : "CanonTest");
+            File.WriteAllText(srcPath, """
+                using System;
+                using System.Collections.Generic;
+                using System.Runtime.CompilerServices;
+
+                class Alpha { public string Name; public Alpha(string n) { Name = n; } }
+                class Beta  { public string Name; public Beta(string n)  { Name = n; } }
+                class Gamma { public string Name; public Gamma(string n) { Name = n; } }
+
+                class Box<T> where T : class
+                {
+                    public static int Counter;
+                    private T _val;
+
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    public Box(T v) { _val = v; Counter++; }
+
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    public T Get() => _val;
+
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    public void Set(T v) { _val = v; }
+
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    public string ElementTypeName() => typeof(T).Name;
+
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    public T[] MakeArray(int n)
+                    {
+                        var arr = new T[n];
+                        arr[0] = _val;
+                        return arr;
+                    }
+
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    public T? TryCast(object o) => o as T;
+
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    public T ExactCast(object o) => (T)o;
+
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    public Box<T> Clone() => new Box<T>(_val);
+
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    public int GetCounter() => Counter;
+                }
+
+                class SubBox<T> : Box<T> where T : class
+                {
+                    public SubBox(T v) : base(v) { }
+                }
+
+                static class GenericHelpers
+                {
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    public static T[] AllocStatic<T>(int n, T first)
+                    {
+                        var arr = new T[n];
+                        arr[0] = first;
+                        return arr;
+                    }
+
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    public static string StaticTypeName<T>() => typeof(T).Name;
+                }
+
+                class Program
+                {
+                    static int Main()
+                    {
+                        var a = new Alpha("a1");
+                        var b = new Beta("b1");
+                        var g = new Gamma("g1");
+
+                        var ba = new Box<Alpha>(a);
+                        var bb = new Box<Beta>(b);
+                        var bg = new Box<Gamma>(g);
+                        var sb = new SubBox<Alpha>(new Alpha("a2"));
+
+                        // Check typeof(T) through canonical DictFromThis
+                        string names = ba.ElementTypeName() + "," + bb.ElementTypeName() + "," + bg.ElementTypeName() + "," + sb.ElementTypeName();
+
+                        // Check new T[] runtime array type
+                        var aa = ba.MakeArray(3);
+                        var ab = bb.MakeArray(2);
+                        var ag = bg.MakeArray(4);
+                        string arrTypes = aa.GetType().Name + "," + ab.GetType().Name + "," + ag.GetType().Name;
+
+                        // Check isinst / as
+                        bool castsOk = ba.TryCast(a) == a && ba.TryCast(b) == null &&
+                                       bb.TryCast(b) == b && bb.TryCast(g) == null &&
+                                       bg.TryCast(g) == g && bg.TryCast(a) == null;
+
+                        // Check exact castclass positive & negative (InvalidCastException)
+                        bool caughtBadCast = false;
+                        try { _ = ba.ExactCast(b); }
+                        catch (InvalidCastException) { caughtBadCast = true; }
+                        bool exactOk = ba.ExactCast(a) == a && bb.ExactCast(b) == b && caughtBadCast;
+
+                        // Check new Box<T> preserves exact runtime type & per-instantiation static field Counter
+                        var cloneA = ba.Clone();
+                        var cloneB = bb.Clone();
+                        bool cloneOk = cloneA.GetType() == typeof(Box<Alpha>) &&
+                                       cloneB.GetType() == typeof(Box<Beta>) &&
+                                       cloneA.GetType() != cloneB.GetType();
+                        // Box<Alpha>.Counter: ba (1), sb (2), cloneA (3) = 3; Box<Beta>.Counter: bb (1), cloneB (2) = 2; Box<Gamma>.Counter: bg (1) = 1
+                        string counters = ba.GetCounter() + "," + bb.GetCounter() + "," + bg.GetCounter();
+
+                        // Check static generic explicit dictionary methods
+                        var sa = GenericHelpers.AllocStatic(2, a);
+                        var sbArr = GenericHelpers.AllocStatic(3, b);
+                        var sg = GenericHelpers.AllocStatic(4, g);
+                        string staticInfo = GenericHelpers.StaticTypeName<Alpha>() + "/" + sa.GetType().Name + "," +
+                                            GenericHelpers.StaticTypeName<Beta>() + "/" + sbArr.GetType().Name + "," +
+                                            GenericHelpers.StaticTypeName<Gamma>() + "/" + sg.GetType().Name;
+
+                        // Check CoreLib List<T> across 3 reference instantiations
+                        var la = new List<Alpha> { a, new Alpha("a3") };
+                        var lb = new List<Beta> { b };
+                        var lg = new List<Gamma> { g, new Gamma("g2"), new Gamma("g3") };
+                        string listCounts = la.Count + "," + lb.Count + "," + lg.Count;
+
+                        Console.WriteLine("names=" + names);
+                        Console.WriteLine("arrs=" + arrTypes);
+                        Console.WriteLine("casts=" + castsOk + ",exact=" + exactOk + ",clone=" + cloneOk);
+                        Console.WriteLine("counters=" + counters);
+                        Console.WriteLine("static=" + staticInfo);
+                        Console.WriteLine("lists=" + listCounts);
+                        return 0;
+                    }
+                }
+                """);
+
+            string cli = ResolveCliPath(FindRepoRoot());
+            var (crc, cstdout, cstderr) = Run(cli, srcPath, "--gc", "netwasmgen", "-o", binPath);
+            Assert.True(crc == 0, $"Compile failed ({crc}):\n{cstdout}\n{cstderr}");
+
+            var (rc, stdout, stderr) = Run(binPath);
+            Assert.True(rc == 0, $"Run failed ({rc}):\n{stdout}\n{stderr}");
+            Assert.Contains("names=Alpha,Beta,Gamma,Alpha", stdout);
+            Assert.Contains("arrs=Alpha[],Beta[],Gamma[]", stdout);
+            Assert.Contains("casts=True,exact=True,clone=True", stdout);
+            Assert.Contains("counters=3,2,1", stdout);
+            Assert.Contains("static=Alpha/Alpha[],Beta/Beta[],Gamma/Gamma[]", stdout);
+            Assert.Contains("lists=2,1,3", stdout);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
 }

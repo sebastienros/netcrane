@@ -246,6 +246,8 @@ public sealed partial class MethodLowerer
     private bool CanInlineAtCurrentDepth(MethodDesc callee)
     {
         if (_inlineDepth >= MaxInlineDepth || _inlineStack.Contains(callee)) return false;
+        if (_ctx.CanonicalGenerics.TryGetGroup(callee, out var cg) && (_canonGroup is not null || cg.NeedsDictionary))
+            return false;
         int req = GetInlineRequiredDepth(_ctx, callee, _inlineStack);
         return req >= 0 && (_inlineDepth + 1 + req) <= MaxInlineDepth;
     }

@@ -36,6 +36,8 @@ public sealed class CompilationContext
     public HashSet<MethodDesc> NoGcMethods { get; }
     /// <summary>Count of stack-allocated objects lowered by EscapeAnalyzer across this compilation.</summary>
     public int StackAllocatedObjectCount { get; set; }
+    /// <summary>Canonical shared generics plan (__Canon) merging reference-type generic instantiations.</summary>
+    public CanonicalGenericsPlan CanonicalGenerics { get; }
 
     private readonly Dictionary<string, string> _stringSymbols = new(StringComparer.Ordinal);
     private readonly Dictionary<FieldDesc, string> _staticFieldSymbols = new();
@@ -57,6 +59,7 @@ public sealed class CompilationContext
     public const string StaticTypeObjectsSymbol = "nc_static_type_objects";
     public const string DelegateTableSymbol = "nc_delegate_trampolines";
     public const string VTableByTypeSymbol = "nc_vtable_by_type";
+    public const string GenericDictByTypeSymbol = "nc_generic_dict_by_type";
     public const string StackTraceCharsSymbol = "nc_stack_trace_chars";
     public const string StackTraceTableSymbol = "nc_stack_trace_table";
     public const string PreallocatedOomSymbol = "nc_preallocated_oom";
@@ -84,7 +87,10 @@ public sealed class CompilationContext
 
         DeclareRuntimeExterns();
         NoGcMethods = SafepointAnalyzer.ComputeNoGcMethods(this);
+        CanonicalGenerics = CanonicalGenericsPass.Build(Universe, World, Layout, Gc);
     }
+
+    public string GetMethodSymbol(MethodDesc method) => CanonicalGenerics.GetMethodSymbol(method);
 
     public int GetOrAssignStackTraceMethodId(MethodDesc method)
     {
@@ -160,6 +166,10 @@ public sealed class CompilationContext
         var ps = new List<NcirType>();
         if (m.HasThis) ps.Add(NcirType.Ptr);
         foreach (var p in m.ParamTypes) ps.Add(ToNcirScalarType(p));
+        if (CanonicalGenerics.NeedsExplicitDictParam(m))
+        {
+            ps.Add(NcirType.Ptr); // hidden canonical generic dictionary pointer
+        }
         if (m.ReturnType.IsStruct)
         {
             ps.Add(NcirType.Ptr); // hidden sret pointer
@@ -634,6 +644,9 @@ public sealed class CompilationContext
             EmitVTables();
         }
 
+        // 5b. Emit pay-for-play canonical generic runtime dictionaries (__Canon)
+        EmitGenericDictionaries();
+
         // 6. Emit finalizer dispatch function if any finalizers are reachable
         if (World.Finalizers.Count > 0)
         {
@@ -642,6 +655,106 @@ public sealed class CompilationContext
 
         // 7. Emit netcrane_managed_main (exported C entry point called from netcrane_native.c's main())
         EmitManagedMain();
+    }
+
+    private void WriteDictEntry(NcirDataObject obj, int slotIndex, CanonDictEntryValue entry)
+    {
+        uint off = (uint)(slotIndex * 8);
+        switch (entry.Kind)
+        {
+            case CanonDictSlotKind.TypeId:
+            {
+                int tid = TryGetTypeId(entry.Type!);
+                BinaryPrimitives.WriteUInt64LittleEndian(obj.Bytes!.AsSpan((int)off, 8), (uint)tid);
+                break;
+            }
+            case CanonDictSlotKind.ArrayAndElemTid:
+            {
+                int arrTid = TryGetTypeId(entry.Type!);
+                int elTid = TryGetTypeId(entry.ElemType!);
+                BinaryPrimitives.WriteUInt64LittleEndian(obj.Bytes!.AsSpan((int)off, 8), (uint)arrTid);
+                BinaryPrimitives.WriteUInt64LittleEndian(obj.Bytes!.AsSpan((int)off + 8, 8), (uint)elTid);
+                break;
+            }
+            case CanonDictSlotKind.StaticFieldAddr:
+            {
+                string sym = EnsureStaticField(entry.StaticField!);
+                obj.Relocs.Add(new NcirDataReloc(off, "data", sym));
+                break;
+            }
+            case CanonDictSlotKind.CalleeDictAddr:
+            {
+                string sym = CanonicalGenerics.ExplicitDictSymbols[entry.CalleeMethod!];
+                obj.Relocs.Add(new NcirDataReloc(off, "data", sym));
+                break;
+            }
+        }
+    }
+
+    private void EmitGenericDictionaries()
+    {
+        // 1. Per-method explicit dictionaries (static & method-generic __Canon methods)
+        foreach (var (member, sym) in CanonicalGenerics.ExplicitDictSymbols.OrderBy(kv => kv.Value, StringComparer.Ordinal))
+        {
+            var group = CanonicalGenerics.MethodToGroup[member];
+            var obj = new NcirDataObject
+            {
+                Name = sym,
+                Writable = false,
+                Align = 8,
+                Bytes = new byte[Math.Max(1, group.LocalDictSlots) * 8]
+            };
+            int slot = 0;
+            foreach (var entry in group.MemberDictEntries[member])
+            {
+                WriteDictEntry(obj, slot, entry);
+                slot += entry.Kind == CanonDictSlotKind.ArrayAndElemTid ? 2 : 1;
+            }
+            Module.AddData(obj);
+        }
+
+        // 2. Per-type dictionaries + nc_generic_dict_by_type[type_id] table (zero bytes if unused)
+        if (!CanonicalGenerics.HasTypeDictionaries) return;
+
+        var byTypeObj = new NcirDataObject
+        {
+            Name = GenericDictByTypeSymbol,
+            Writable = false,
+            Align = 8,
+            Bytes = new byte[TypeTable.Capacity * 8]
+        };
+
+        foreach (var (allocDt, (canonTypeKey, matchedGenericBase)) in CanonicalGenerics.ConcreteTypeDictBindings.OrderBy(kv => TryGetTypeId(kv.Key)))
+        {
+            int tid = TryGetTypeId(allocDt);
+            if (tid <= 0) continue;
+            int totalSlots = CanonicalGenerics.TypeDictSlotCounts[canonTypeKey];
+            string tdictSym = $"nc_tdict_{tid}";
+            var tdictObj = new NcirDataObject
+            {
+                Name = tdictSym,
+                Writable = false,
+                Align = 8,
+                Bytes = new byte[Math.Max(1, totalSlots) * 8]
+            };
+
+            foreach (var group in CanonicalGenerics.TypeDictGroupsByCanonType[canonTypeKey])
+            {
+                var concreteMember = Universe.GetMethod(matchedGenericBase, group.Representative.Handle, Array.Empty<TypeDesc>());
+                if (!group.MemberDictEntries.TryGetValue(concreteMember, out var entries)) continue;
+                int slot = group.TypeDictBaseSlot;
+                foreach (var entry in entries)
+                {
+                    WriteDictEntry(tdictObj, slot, entry);
+                    slot += entry.Kind == CanonDictSlotKind.ArrayAndElemTid ? 2 : 1;
+                }
+            }
+
+            Module.AddData(tdictObj);
+            byTypeObj.Relocs.Add(new NcirDataReloc((uint)(tid * 8), "data", tdictSym));
+        }
+
+        Module.AddData(byTypeObj);
     }
 
     private int GetOrAssignVTableSlot(MethodDesc vcall)
@@ -673,14 +786,15 @@ public sealed class CompilationContext
         callArgs[0] = fn.BinOp("i_add", fn.UseVar(0), fn.Icon(NcirType.Ptr, vl.BoxedPayloadOffset));
         for (int i = 1; i < paramTypes.Length; i++) callArgs[i] = fn.UseVar((uint)i);
 
+        string implSym = GetMethodSymbol(valueTypeImpl);
         if (returnTypes.Length > 0)
         {
-            uint rv = fn.Call(valueTypeImpl.SymbolName, true, callArgs)!.Value;
+            uint rv = fn.Call(implSym, true, callArgs)!.Value;
             fn.Return(rv);
         }
         else
         {
-            fn.Call(valueTypeImpl.SymbolName, false, callArgs);
+            fn.Call(implSym, false, callArgs);
             fn.Return();
         }
 
@@ -718,7 +832,7 @@ public sealed class CompilationContext
                 }
                 arr[slot] = impl.DeclaringType.IsValueType
                     ? GetOrCreateUnboxThunk(impl)
-                    : impl.SymbolName;
+                    : GetMethodSymbol(impl);
             }
         }
 
@@ -817,14 +931,15 @@ public sealed class CompilationContext
                 var vl = Layout.GetLayout(impl.DeclaringType);
                 callArgs[0] = fn.BinOp("i_add", callArgs[0], fn.Icon(NcirType.Ptr, vl.BoxedPayloadOffset));
             }
+            string implSym = GetMethodSymbol(impl);
             if (returnTypes.Length > 0)
             {
-                uint rv = fn.Call(impl.SymbolName, true, callArgs)!.Value;
+                uint rv = fn.Call(implSym, true, callArgs)!.Value;
                 fn.Return(rv);
             }
             else
             {
-                fn.Call(impl.SymbolName, false, callArgs);
+                fn.Call(implSym, false, callArgs);
                 fn.Return();
             }
             Module.Functions.Add(fn);
@@ -897,14 +1012,15 @@ public sealed class CompilationContext
                 var vl = Layout.GetLayout(impl.DeclaringType);
                 callArgs[0] = fn.BinOp("i_add", callArgs[0], fn.Icon(NcirType.Ptr, vl.BoxedPayloadOffset));
             }
+            string implSym = GetMethodSymbol(impl);
             if (returnTypes.Length > 0)
             {
-                uint rv = fn.Call(impl.SymbolName, true, callArgs)!.Value;
+                uint rv = fn.Call(implSym, true, callArgs)!.Value;
                 fn.Return(rv);
             }
             else
             {
-                fn.Call(impl.SymbolName, false, callArgs);
+                fn.Call(implSym, false, callArgs);
                 fn.Return();
             }
             fn.SwitchToBlock(cur);
@@ -940,6 +1056,7 @@ public sealed class CompilationContext
 
             var (rawParams, rawRets) = GetManagedSignature(targetMethod);
             var fn = new NcirFunction { Name = trampName };
+            string directSym = GetMethodSymbol(targetMethod);
             if (targetMethod.HasThis)
             {
                 // Already takes `this` as param 0!
@@ -952,8 +1069,8 @@ public sealed class CompilationContext
                 for (int i = 0; i < rawParams.Length; i++) args[i] = fn.UseVar((uint)i);
                 string callee = targetMethod.IsVirtual && World.VirtualCallTargets.Contains(targetMethod)
                     ? GetVirtualDispatchStub(targetMethod)
-                    : targetMethod.SymbolName;
-                if (callee == targetMethod.SymbolName && targetMethod.DeclaringType.IsValueType)
+                    : directSym;
+                if (callee == directSym && targetMethod.DeclaringType.IsValueType)
                 {
                     var vl = Layout.GetLayout(targetMethod.DeclaringType);
                     args[0] = fn.BinOp("i_add", args[0], fn.Icon(NcirType.Ptr, vl.BoxedPayloadOffset));
@@ -978,10 +1095,10 @@ public sealed class CompilationContext
                 uint[] args = new uint[rawParams.Length];
                 for (int i = 0; i < rawParams.Length; i++) args[i] = fn.UseVar((uint)(i + 1));
                 if (rawRets.Length > 0)
-                    fn.Return(fn.Call(targetMethod.SymbolName, true, args)!.Value);
+                    fn.Return(fn.Call(directSym, true, args)!.Value);
                 else
                 {
-                    fn.Call(targetMethod.SymbolName, false, args);
+                    fn.Call(directSym, false, args);
                     fn.Return();
                 }
             }
@@ -1019,7 +1136,7 @@ public sealed class CompilationContext
             fn.BrIf(eq, bCall, bNext);
 
             fn.SwitchToBlock(bCall);
-            fn.Call(fin.SymbolName, false, obj);
+            fn.Call(GetMethodSymbol(fin), false, obj);
             fn.Jump(bDone);
 
             fn.SwitchToBlock(bNext);

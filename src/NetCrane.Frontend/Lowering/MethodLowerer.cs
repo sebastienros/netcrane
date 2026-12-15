@@ -59,6 +59,10 @@ public sealed partial class MethodLowerer
     private readonly HashSet<int> _freshYoungLocals = new();
     private int _stackTraceMethodId;
 
+    // Wave 5: Canonical shared generics (__Canon)
+    private readonly CanonicalMethodGroup? _canonGroup;
+    private readonly uint? _canonDictParamVar;
+
     // Exception handling groups
     private readonly List<TryGroup> _tryGroups = new();
     private readonly Dictionary<int, List<TryGroup>> _tryEntriesByOffset = new();
@@ -120,6 +124,7 @@ public sealed partial class MethodLowerer
 
     public static void LowerMethod(CompilationContext ctx, MethodDesc method)
     {
+        if (ctx.CanonicalGenerics.IsSkippedDuplicate(method)) return;
         if (IntrinsicLowerer.TryEmitSpecialMethod(ctx, method)) return;
         if (method.Handle.IsNil || method.IsAbstract) return;
 
@@ -128,7 +133,7 @@ public sealed partial class MethodLowerer
         {
             // Empty stub for methods without body
             var (ps, rets) = ctx.GetManagedSignature(method);
-            var stub = new NcirFunction { Name = method.SymbolName };
+            var stub = new NcirFunction { Name = ctx.GetMethodSymbol(method) };
             foreach (var p in ps) { stub.Params.Add(p); stub.DeclareVar(p); }
             foreach (var r in rets) stub.Returns.Add(r);
             stub.SwitchToBlock(stub.CreateBlock());
@@ -152,13 +157,14 @@ public sealed partial class MethodLowerer
         _isInlined = false;
         _inlineDepth = 0;
         _inlineStack = new HashSet<MethodDesc> { method };
+        _canonGroup = ctx.CanonicalGenerics.TryGetGroup(method, out var cg) ? cg : null;
 
         var typeArgs = method.DeclaringType is DefinedTypeDesc dt ? dt.TypeArgs : Array.Empty<TypeDesc>();
         _genCtx = new GenericContext(_u, typeArgs, method.MethodTypeArgs);
 
         var body = method.Assembly.PeReader.GetMethodBody(rva);
         _insts = _u.GetDecodedIl(method.Assembly, method.Handle, rva);
-        _trimInfo = ctx.World.MethodTrimInfos.GetValueOrDefault(method);
+        _trimInfo = _canonGroup is null ? ctx.World.MethodTrimInfos.GetValueOrDefault(method) : null;
         if (_trimInfo is not null && body.ExceptionRegions.Length > 0)
         {
             var ehBuilder = ImmutableArray.CreateBuilder<ExceptionRegion>();
@@ -192,7 +198,7 @@ public sealed partial class MethodLowerer
 
         // Create NCIR function & params
         var (ps, rets) = _ctx.GetManagedSignature(method);
-        _fn = new NcirFunction { Name = method.SymbolName };
+        _fn = new NcirFunction { Name = _canonGroup?.CanonicalSymbol ?? method.SymbolName };
         _paramVars = new uint[ps.Length];
         for (int i = 0; i < ps.Length; i++)
         {
@@ -204,6 +210,38 @@ public sealed partial class MethodLowerer
         {
             _sretVar = _paramVars[^1];
         }
+        if (_canonGroup is { NeedsDictionary: true, DictFromThis: false })
+        {
+            _canonDictParamVar = method.ReturnType.IsStruct ? _paramVars[^2] : _paramVars[^1];
+        }
+    }
+
+    private uint EmitLoadCanonDictPtr()
+    {
+        if (_canonGroup!.DictFromThis)
+        {
+            uint thisPtr = LoadVarStorage(_argStorage[0]);
+            uint tid = _fn.Load(NcirType.I32, thisPtr, 0, NcirMemFlags.ReadOnly);
+            uint tid64 = _fn.Conv("u_extend", NcirType.Ptr, tid);
+            uint table = _fn.GlobalAddr(CompilationContext.GenericDictByTypeSymbol);
+            uint off = _fn.BinOp("ishl", tid64, _fn.Icon(NcirType.Ptr, 3));
+            return _fn.Load(NcirType.Ptr, _fn.BinOp("i_add", table, off), 0, NcirMemFlags.RodataTable);
+        }
+        return _fn.UseVar(_canonDictParamVar!.Value);
+    }
+
+    private uint EmitLoadCanonDictSlotU32(int localSlot)
+    {
+        int slot = (_canonGroup!.DictFromThis ? _canonGroup.TypeDictBaseSlot : 0) + localSlot;
+        uint dictPtr = EmitLoadCanonDictPtr();
+        return _fn.Load(NcirType.I32, dictPtr, slot * 8, NcirMemFlags.RodataTable);
+    }
+
+    private uint EmitLoadCanonDictSlotPtr(int localSlot)
+    {
+        int slot = (_canonGroup!.DictFromThis ? _canonGroup.TypeDictBaseSlot : 0) + localSlot;
+        uint dictPtr = EmitLoadCanonDictPtr();
+        return _fn.Load(NcirType.Ptr, dictPtr, slot * 8, NcirMemFlags.RodataTable);
     }
 
     private VarStorage AllocateStorage(TypeDesc ty, bool isArg, uint argParamVar, bool addrTaken, bool forceNoRoot = false)
@@ -273,7 +311,7 @@ public sealed partial class MethodLowerer
         AnalyzeBasicBlockPeepholes();
 
         // Intra-procedural escape analysis for stack-allocating small non-escaping objects
-        if (_ehRegions.Length == 0 && _trimInfo is not null && !_ctx.World.IsMultithreaded)
+        if (_ehRegions.Length == 0 && _trimInfo is not null && !_ctx.World.IsMultithreaded && _canonGroup is null)
         {
             _escapeInfo = EscapeAnalyzer.Analyze(_ctx, _method, _insts, _trimInfo, _argTypes, _localTypes, _genCtx, hasExceptionRegions: false);
             if (_escapeInfo.HasStackAllocs)
@@ -2268,14 +2306,22 @@ public sealed partial class MethodLowerer
             case IlOpCode.Ldsfld:
             {
                 var fld = _u.ResolveFieldEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-                if (CompileTimeConstants.TryEvalConstantStaticField(fld, out var constFld))
+                uint addr;
+                if (_canonGroup is not null && _canonGroup.DictSlotsByOffset.TryGetValue(ins.Offset, out var sfSlot))
                 {
-                    stack.Add(new(_fn.Icon(NcirType.I32, constFld.IntValue), fld.FieldType));
-                    break;
+                    addr = EmitLoadCanonDictSlotPtr(sfSlot.LocalSlotIndex);
                 }
-                EmitCctorGuardIfNeeded(fld.DeclaringType, stack);
-                string sym = _ctx.EnsureStaticField(fld);
-                uint addr = _fn.GlobalAddr(sym);
+                else
+                {
+                    if (CompileTimeConstants.TryEvalConstantStaticField(fld, out var constFld))
+                    {
+                        stack.Add(new(_fn.Icon(NcirType.I32, constFld.IntValue), fld.FieldType));
+                        break;
+                    }
+                    EmitCctorGuardIfNeeded(fld.DeclaringType, stack);
+                    string sym = _ctx.EnsureStaticField(fld);
+                    addr = _fn.GlobalAddr(sym);
+                }
                 if (fld.FieldType.IsStruct)
                 {
                     var buf = _tempStructBufs[ins.Offset];
@@ -2292,18 +2338,29 @@ public sealed partial class MethodLowerer
             case IlOpCode.Ldsflda:
             {
                 var fld = _u.ResolveFieldEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-                EmitCctorGuardIfNeeded(fld.DeclaringType, stack);
-                string sym = _ctx.EnsureStaticField(fld);
-                stack.Add(new(_fn.GlobalAddr(sym), _u.MakeByRef(fld.FieldType)));
+                uint addr;
+                if (_canonGroup is not null && _canonGroup.DictSlotsByOffset.TryGetValue(ins.Offset, out var sfSlot))
+                {
+                    addr = EmitLoadCanonDictSlotPtr(sfSlot.LocalSlotIndex);
+                }
+                else
+                {
+                    EmitCctorGuardIfNeeded(fld.DeclaringType, stack);
+                    string sym = _ctx.EnsureStaticField(fld);
+                    addr = _fn.GlobalAddr(sym);
+                }
+                stack.Add(new(addr, _u.MakeByRef(fld.FieldType)));
                 break;
             }
             case IlOpCode.Stsfld:
             {
                 var fld = _u.ResolveFieldEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-                EmitCctorGuardIfNeeded(fld.DeclaringType, stack);
+                bool hasCanonSlot = _canonGroup is not null && _canonGroup.DictSlotsByOffset.TryGetValue(ins.Offset, out _);
+                if (!hasCanonSlot) EmitCctorGuardIfNeeded(fld.DeclaringType, stack);
                 var val = Pop(stack);
-                string sym = _ctx.EnsureStaticField(fld);
-                uint addr = _fn.GlobalAddr(sym);
+                uint addr = hasCanonSlot
+                    ? EmitLoadCanonDictSlotPtr(_canonGroup!.DictSlotsByOffset[ins.Offset].LocalSlotIndex)
+                    : _fn.GlobalAddr(_ctx.EnsureStaticField(fld));
                 if (fld.FieldType.IsStruct)
                 {
                     var l = _ctx.Layout.GetLayout(fld.FieldType);
@@ -2322,8 +2379,14 @@ public sealed partial class MethodLowerer
                 var lenItem = Pop(stack);
                 var el = _u.ResolveTypeEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
                 var arrTy = _u.MakeSzArray(el);
-                int arrTid = _ctx.GetTypeId(arrTy);
-                int elTid = _ctx.GetTypeId(el);
+                CanonDictSlot? arrDictSlot = null;
+                bool hasCanonArr = _canonGroup is not null && _canonGroup.DictSlotsByOffset.TryGetValue(ins.Offset, out arrDictSlot);
+                uint arrTidVal = hasCanonArr
+                    ? EmitLoadCanonDictSlotU32(arrDictSlot!.LocalSlotIndex)
+                    : _fn.Icon(NcirType.I32, _ctx.GetTypeId(arrTy));
+                uint elTidVal = hasCanonArr
+                    ? EmitLoadCanonDictSlotU32(arrDictSlot!.LocalSlotIndex + 1)
+                    : _fn.Icon(NcirType.I32, _ctx.GetTypeId(el));
                 int elSz = el.IsValueType ? _ctx.Layout.GetLayout(el).StorageSize : TargetLayoutEngine.PointerSize;
 
                 // Inline bump-run fast path for small fixed-length arrays (bytes < 256 -> zero runtime call, zero root spills!)
@@ -2367,11 +2430,11 @@ public sealed partial class MethodLowerer
                         // Fast path: bump run cursor and write array header (elements are pre-zeroed by run allocator)
                         _fn.SwitchToBlock(bFast);
                         _fn.Store(_fn.BinOp("i_add", cur, _fn.Icon(NcirType.Ptr, slot)), runsPtr, byteOffset, NcirMemFlags.NoTrap);
-                        _fn.Store32(_fn.Icon(NcirType.I32, arrTid), cur, 0, NcirMemFlags.NoTrap);
+                        _fn.Store32(arrTidVal, cur, 0, NcirMemFlags.NoTrap);
                         _fn.Store32(_fn.Icon(NcirType.I32, constLen), cur, TargetLayoutEngine.ArrayLengthOffset, NcirMemFlags.NoTrap);
                         _fn.Store(_fn.BinOp("i_add", cur, _fn.Icon(NcirType.Ptr, TargetLayoutEngine.ArrayInlineDataOffset)),
                             cur, TargetLayoutEngine.ArrayDataPointerOffset, NcirMemFlags.NoTrap);
-                        _fn.Store32(_fn.Icon(NcirType.I32, elTid), cur, TargetLayoutEngine.ArrayElementTypeIdOffset, NcirMemFlags.NoTrap);
+                        _fn.Store32(elTidVal, cur, TargetLayoutEngine.ArrayElementTypeIdOffset, NcirMemFlags.NoTrap);
                         _fn.DefVar(arrVar, cur);
                         _fn.Jump(bDone);
 
@@ -2380,9 +2443,9 @@ public sealed partial class MethodLowerer
                         FlushLiveStackRoots(stack);
                         uint slowArr = el.IsValueType
                             ? _fn.Call("allocate_value_array", true, _fn.Icon(NcirType.I32, constLen),
-                                _fn.Icon(NcirType.I32, arrTid), _fn.Icon(NcirType.I32, elTid), _fn.Icon(NcirType.I32, elSz))!.Value
+                                arrTidVal, elTidVal, _fn.Icon(NcirType.I32, elSz))!.Value
                             : _fn.Call("allocate_reference_array", true, _fn.Icon(NcirType.I32, constLen),
-                                _fn.Icon(NcirType.I32, arrTid), _fn.Icon(NcirType.I32, elTid))!.Value;
+                                arrTidVal, elTidVal)!.Value;
                         var bOomFast = _fn.CreateBlock();
                         var bSlowOk = _fn.CreateBlock();
                         _fn.BrIf(_fn.ICmp("eq", slowArr, _fn.Icon(NcirType.Ptr, 0)), bOomFast, bSlowOk);
@@ -2449,13 +2512,13 @@ public sealed partial class MethodLowerer
                 uint arr;
                 if (el.IsValueType)
                 {
-                    arr = _fn.Call("allocate_value_array", true, len32, _fn.Icon(NcirType.I32, arrTid),
-                        _fn.Icon(NcirType.I32, elTid), _fn.Icon(NcirType.I32, elSz))!.Value;
+                    arr = _fn.Call("allocate_value_array", true, len32, arrTidVal,
+                        elTidVal, _fn.Icon(NcirType.I32, elSz))!.Value;
                 }
                 else
                 {
-                    arr = _fn.Call("allocate_reference_array", true, len32, _fn.Icon(NcirType.I32, arrTid),
-                        _fn.Icon(NcirType.I32, elTid))!.Value;
+                    arr = _fn.Call("allocate_reference_array", true, len32, arrTidVal,
+                        elTidVal)!.Value;
                 }
                 var bOom = _fn.CreateBlock();
                 var bAllocated = _fn.CreateBlock();
@@ -2609,7 +2672,10 @@ public sealed partial class MethodLowerer
                 var t = _u.ResolveTypeEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
                 if (!t.IsValueType)
                 {
-                    EmitCastCheck(obj.Val, t, throwOnFail: true, stack);
+                    if (_canonGroup is not null && _canonGroup.DictSlotsByOffset.TryGetValue(ins.Offset, out var uaSlot))
+                        EmitCastCheckDynamic(obj.Val, EmitLoadCanonDictSlotU32(uaSlot.LocalSlotIndex), stack);
+                    else
+                        EmitCastCheck(obj.Val, t, throwOnFail: true, stack);
                     stack.Add(new(obj.Val, t));
                 }
                 else if (t is DefinedTypeDesc ndt && ndt.IsNullable)
@@ -2665,7 +2731,10 @@ public sealed partial class MethodLowerer
             {
                 var obj = Pop(stack);
                 var t = _u.ResolveTypeEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-                EmitCastCheck(obj.Val, t, throwOnFail: true, stack);
+                if (_canonGroup is not null && _canonGroup.DictSlotsByOffset.TryGetValue(ins.Offset, out var ccSlot))
+                    EmitCastCheckDynamic(obj.Val, EmitLoadCanonDictSlotU32(ccSlot.LocalSlotIndex), stack);
+                else
+                    EmitCastCheck(obj.Val, t, throwOnFail: true, stack);
                 stack.Add(new(obj.Val, t.IsValueType ? _u.ObjectType : t));
                 break;
             }
@@ -2673,7 +2742,9 @@ public sealed partial class MethodLowerer
             {
                 var obj = Pop(stack);
                 var t = _u.ResolveTypeEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-                uint res = EmitIsInst(obj.Val, t);
+                uint res = _canonGroup is not null && _canonGroup.DictSlotsByOffset.TryGetValue(ins.Offset, out var iiSlot)
+                    ? EmitIsInstDynamic(obj.Val, EmitLoadCanonDictSlotU32(iiSlot.LocalSlotIndex))
+                    : EmitIsInst(obj.Val, t);
                 stack.Add(new(res, t.IsValueType ? _u.ObjectType : t));
                 break;
             }
@@ -2690,9 +2761,17 @@ public sealed partial class MethodLowerer
                 uint dst = GetStructBufAddress(buf);
                 if (h.Kind is HandleKind.TypeDefinition or HandleKind.TypeReference or HandleKind.TypeSpecification)
                 {
-                    var t = _u.ResolveTypeEntity(_method.Assembly, h, _genCtx);
-                    int tid = _ctx.TryGetTypeId(t);
-                    _fn.Store(_fn.Icon(NcirType.I32, tid), dst, 0);
+                    uint tidVal;
+                    if (_canonGroup is not null && _canonGroup.DictSlotsByOffset.TryGetValue(ins.Offset, out var tokSlot))
+                    {
+                        tidVal = EmitLoadCanonDictSlotU32(tokSlot.LocalSlotIndex);
+                    }
+                    else
+                    {
+                        var t = _u.ResolveTypeEntity(_method.Assembly, h, _genCtx);
+                        tidVal = _fn.Icon(NcirType.I32, _ctx.TryGetTypeId(t));
+                    }
+                    _fn.Store(tidVal, dst, 0);
                     stack.Add(new(dst, _u.ResolveCoreType("System.RuntimeTypeHandle")));
                 }
                 else if (h.Kind is HandleKind.FieldDefinition or HandleKind.MemberReference)
@@ -2715,7 +2794,7 @@ public sealed partial class MethodLowerer
                 if (_ctx.World.DelegateMethodIds.TryGetValue(target, out int mid))
                     stack.Add(new(_fn.Icon(NcirType.Ptr, mid), _u.IntPtrType));
                 else
-                    stack.Add(new(_fn.FuncAddr(target.SymbolName), _u.IntPtrType));
+                    stack.Add(new(_fn.FuncAddr(_ctx.GetMethodSymbol(target)), _u.IntPtrType));
                 break;
             }
             case IlOpCode.Ldvirtftn:
@@ -2748,8 +2827,8 @@ public sealed partial class MethodLowerer
                     var helper = ReachabilityAnalyzer.FindStringCtorHelper(_u, ctor)
                         ?? throw new InvalidOperationException($"String.Ctor helper not found for {ctor}");
                     FlushLiveStackRoots(stack);
-                    uint[] callArgs = BuildCallArgs(helper, null, rawArgs, null);
-                    uint str = _fn.Call(helper.SymbolName, true, callArgs)!.Value;
+                    uint[] callArgs = BuildCallArgs(helper, null, rawArgs, null, ins.Offset);
+                    uint str = _fn.Call(_ctx.GetMethodSymbol(helper), true, callArgs)!.Value;
                     ReloadAndClearLiveStackRoots(stack);
                     stack.Add(new(str, _u.StringType));
                     break;
@@ -2777,8 +2856,8 @@ public sealed partial class MethodLowerer
                         {
                             EmitZeroBytes(dst, TargetLayoutEngine.AlignUp(buf.Size, 8));
                             FlushLiveStackRoots(stack);
-                            uint[] callArgs = BuildCallArgs(ctor, dst, rawArgs, null);
-                            _fn.Call(ctor.SymbolName, false, callArgs);
+                            uint[] callArgs = BuildCallArgs(ctor, dst, rawArgs, null, ins.Offset);
+                            _fn.Call(_ctx.GetMethodSymbol(ctor), false, callArgs);
                             ReloadAndClearLiveStackRoots(stack);
                             stack.Add(new(dst, ctor.DeclaringType));
                         }
@@ -2792,16 +2871,17 @@ public sealed partial class MethodLowerer
                         {
                             TryInlineCallee(ctor, addr, rawArgs, null, out _);
                         }
-                        else if (_ehRegions.Length == 0 && _ctx.NoGcMethods.Contains(ctor))
+                        else if (_ehRegions.Length == 0 && _ctx.NoGcMethods.Contains(ctor) &&
+                                 (!_ctx.CanonicalGenerics.TryGetGroup(ctor, out var vcg) || vcg.Members.All(m => _ctx.NoGcMethods.Contains(m))))
                         {
-                            uint[] callArgs = BuildCallArgs(ctor, addr, rawArgs, null);
-                            _fn.Call(ctor.SymbolName, false, callArgs);
+                            uint[] callArgs = BuildCallArgs(ctor, addr, rawArgs, null, ins.Offset);
+                            _fn.Call(_ctx.GetMethodSymbol(ctor), false, callArgs);
                         }
                         else
                         {
                             FlushLiveStackRoots(stack);
-                            uint[] callArgs = BuildCallArgs(ctor, addr, rawArgs, null);
-                            _fn.Call(ctor.SymbolName, false, callArgs);
+                            uint[] callArgs = BuildCallArgs(ctor, addr, rawArgs, null, ins.Offset);
+                            _fn.Call(_ctx.GetMethodSymbol(ctor), false, callArgs);
                             ReloadAndClearLiveStackRoots(stack);
                         }
                         stack.Add(new(IntrinsicLowerer.EmitLoadTyped(_fn, ctor.DeclaringType, addr), ctor.DeclaringType));
@@ -2823,16 +2903,21 @@ public sealed partial class MethodLowerer
                     else
                     {
                         // EscapeAnalyzer guarantees ctor is in NoGcMethods and non-escaping
-                        uint[] callArgs = BuildCallArgs(ctor, obj, rawArgs, null);
-                        _fn.Call(ctor.SymbolName, false, callArgs);
+                        uint[] callArgs = BuildCallArgs(ctor, obj, rawArgs, null, ins.Offset);
+                        _fn.Call(_ctx.GetMethodSymbol(ctor), false, callArgs);
                     }
                     stack.Add(new(obj, ctor.DeclaringType, Hints: ValueHints.StackAllocated | ValueHints.FreshYoung));
                 }
                 else
                 {
                     var layout = _ctx.Layout.GetLayout(ctor.DeclaringType);
-                    int tid = _ctx.GetTypeId(ctor.DeclaringType);
-                    bool hasFinalizer = ctor.DeclaringType is DefinedTypeDesc fdt && _ctx.World.Finalizers.ContainsKey(fdt);
+                    CanonDictSlot? newObjSlot = null;
+                    bool hasCanonNewObj = _canonGroup is not null &&
+                        _canonGroup.DictSlotsByOffset.TryGetValue(ins.Offset, out newObjSlot) &&
+                        newObjSlot.Kind == CanonDictSlotKind.TypeId;
+                    int tid = hasCanonNewObj ? 0 : _ctx.GetTypeId(ctor.DeclaringType);
+                    uint? dynamicTidVal = hasCanonNewObj ? EmitLoadCanonDictSlotU32(newObjSlot!.LocalSlotIndex) : null;
+                    bool hasFinalizer = !hasCanonNewObj && ctor.DeclaringType is DefinedTypeDesc fdt && _ctx.World.Finalizers.ContainsKey(fdt);
                     bool containsRefs = layout.ObjectRefBitmap.Any(b => b);
 
                     uint obj = EmitAllocObject(
@@ -2845,20 +2930,24 @@ public sealed partial class MethodLowerer
                         includeSsaRoots: true,
                         extraRootOffset: 0,
                         structValPtr: null,
-                        out _);
+                        out _,
+                        dynamicTidVal: dynamicTidVal);
 
                     ValueHints objHints = ValueHints.None;
-                    if (CanInlineAtCurrentDepth(ctor))
+                    string ctorSym = _ctx.GetMethodSymbol(ctor);
+                    bool ctorNoGc = !hasCanonNewObj && _ehRegions.Length == 0 && _ctx.NoGcMethods.Contains(ctor) &&
+                        (!_ctx.CanonicalGenerics.TryGetGroup(ctor, out var ccg) || ccg.Members.All(m => _ctx.NoGcMethods.Contains(m)));
+                    if (!hasCanonNewObj && CanInlineAtCurrentDepth(ctor))
                     {
                         // Safepoint-free constructor inlined directly: zero call overhead, zero null checks on fresh `this`, and zero young-object barriers!
                         TryInlineCallee(ctor, obj, rawArgs, null, out _, freshNewObjThis: true);
                         objHints = ValueHints.FreshYoung;
                     }
-                    else if (_ehRegions.Length == 0 && _ctx.NoGcMethods.Contains(ctor))
+                    else if (ctorNoGc)
                     {
                         // Constructor proven non-allocating on returning paths: no root spill/reload needed!
-                        uint[] callArgs = BuildCallArgs(ctor, obj, rawArgs, null);
-                        _fn.Call(ctor.SymbolName, false, callArgs);
+                        uint[] callArgs = BuildCallArgs(ctor, obj, rawArgs, null, ins.Offset);
+                        _fn.Call(ctorSym, false, callArgs);
                         objHints = ValueHints.FreshYoung;
                     }
                     else
@@ -2867,8 +2956,8 @@ public sealed partial class MethodLowerer
                         FlushLiveStackRoots(stack);
                         int objSlot = _tempRootBase + stack.Count;
                         if (_rootFrameVar.HasValue) _fn.Store(obj, _fn.UseVar(_rootFrameVar.Value), objSlot * 8, NcirMemFlags.NoTrap);
-                        uint[] callArgs = BuildCallArgs(ctor, obj, rawArgs, null);
-                        _fn.Call(ctor.SymbolName, false, callArgs);
+                        uint[] callArgs = BuildCallArgs(ctor, obj, rawArgs, null, ins.Offset);
+                        _fn.Call(ctorSym, false, callArgs);
                         if (_rootFrameVar.HasValue)
                         {
                             uint rf = _fn.UseVar(_rootFrameVar.Value);
@@ -3059,16 +3148,18 @@ public sealed partial class MethodLowerer
                         _fn.BrIf(_fn.ICmp("eq", actualTid, _fn.Icon(NcirType.I32, cid0)), bT0, bChk1);
 
                         _fn.SwitchToBlock(bT0);
-                        if (hasRet) _fn.DefVar(resVar!.Value, _fn.Call(biImpls[0].Impl.SymbolName, true, biArgs)!.Value);
-                        else _fn.Call(biImpls[0].Impl.SymbolName, false, biArgs);
+                        string biSym0 = _ctx.GetMethodSymbol(biImpls[0].Impl);
+                        if (hasRet) _fn.DefVar(resVar!.Value, _fn.Call(biSym0, true, biArgs)!.Value);
+                        else _fn.Call(biSym0, false, biArgs);
                         _fn.Jump(bDone);
 
                         _fn.SwitchToBlock(bChk1);
                         _fn.BrIf(_fn.ICmp("eq", actualTid, _fn.Icon(NcirType.I32, cid1)), bT1, bMiss);
 
                         _fn.SwitchToBlock(bT1);
-                        if (hasRet) _fn.DefVar(resVar!.Value, _fn.Call(biImpls[1].Impl.SymbolName, true, biArgs)!.Value);
-                        else _fn.Call(biImpls[1].Impl.SymbolName, false, biArgs);
+                        string biSym1 = _ctx.GetMethodSymbol(biImpls[1].Impl);
+                        if (hasRet) _fn.DefVar(resVar!.Value, _fn.Call(biSym1, true, biArgs)!.Value);
+                        else _fn.Call(biSym1, false, biArgs);
                         _fn.Jump(bDone);
 
                         _fn.SwitchToBlock(bMiss);
@@ -3082,10 +3173,10 @@ public sealed partial class MethodLowerer
                     }
                 }
 
-                string calleeSym = isVirtual ? _ctx.GetVirtualDispatchStub(target) : target.SymbolName;
+                string calleeSym = isVirtual ? _ctx.GetVirtualDispatchStub(target) : _ctx.GetMethodSymbol(target);
 
                 if (!skipSafepoint) FlushLiveStackRoots(stack);
-                uint[] callArgs = BuildCallArgs(target, thisVal, rawArgs, sretAddr);
+                uint[] callArgs = BuildCallArgs(target, thisVal, rawArgs, sretAddr, ins.Offset);
                 if (target.ReturnType.Primitive == PrimitiveKind.Void || target.ReturnType.IsStruct)
                 {
                     _fn.Call(calleeSym, false, callArgs);
@@ -3161,7 +3252,7 @@ public sealed partial class MethodLowerer
         return res;
     }
 
-    private uint[] BuildCallArgs(MethodDesc target, uint? thisVal, StackItem[] rawArgs, uint? sretAddr)
+    private uint[] BuildCallArgs(MethodDesc target, uint? thisVal, StackItem[] rawArgs, uint? sretAddr, int callOffset = -1)
     {
         var list = new List<uint>();
         if (thisVal.HasValue) list.Add(thisVal.Value);
@@ -3170,6 +3261,15 @@ public sealed partial class MethodLowerer
             list.Add(target.ParamTypes[i].IsStruct
                 ? rawArgs[i].Val
                 : CoerceScalar(rawArgs[i].Val, rawArgs[i].Type, target.ParamTypes[i]));
+        }
+        if (_ctx.CanonicalGenerics.NeedsExplicitDictParam(target))
+        {
+            uint dictPtr = _canonGroup is not null && callOffset >= 0 &&
+                           _canonGroup.DictSlotsByOffset.TryGetValue(callOffset, out var cslot) &&
+                           cslot.Kind == CanonDictSlotKind.CalleeDictAddr
+                ? EmitLoadCanonDictSlotPtr(cslot.LocalSlotIndex)
+                : _fn.GlobalAddr(_ctx.CanonicalGenerics.ExplicitDictSymbols[target]);
+            list.Add(dictPtr);
         }
         if (sretAddr.HasValue) list.Add(sretAddr.Value);
         return list.ToArray();
@@ -3282,9 +3382,11 @@ public sealed partial class MethodLowerer
         bool includeSsaRoots,
         int extraRootOffset,
         uint? structValPtr,
-        out uint updatedStructValPtr)
+        out uint updatedStructValPtr,
+        uint? dynamicTidVal = null)
     {
         updatedStructValPtr = structValPtr ?? 0;
+        uint tidVal = dynamicTidVal ?? _fn.Icon(NcirType.I32, tid);
 
         if (_ctx.HasInlineAllocationRuns && !hasFinalizer && size > 0 && size < 256)
         {
@@ -3341,7 +3443,7 @@ public sealed partial class MethodLowerer
             // Fast path: bump run cursor and write type_id; zero call, zero root spills!
             _fn.SwitchToBlock(bFast);
             _fn.Store(_fn.BinOp("i_add", cur, _fn.Icon(NcirType.Ptr, slot)), runsPtr, byteOffset, NcirMemFlags.NoTrap);
-            _fn.Store32(_fn.Icon(NcirType.I32, tid), cur, 0, NcirMemFlags.NoTrap);
+            _fn.Store32(tidVal, cur, 0, NcirMemFlags.NoTrap);
             _fn.DefVar(objVar, cur);
             _fn.Jump(bDone);
 
@@ -3357,7 +3459,7 @@ public sealed partial class MethodLowerer
             }
 
             uint slowObj = _fn.Call("allocate_object_fallback", true,
-                _fn.Icon(NcirType.Ptr, size), _fn.Icon(NcirType.I32, tid))!.Value;
+                _fn.Icon(NcirType.Ptr, size), tidVal)!.Value;
 
             var bOom = _fn.CreateBlock();
             var bSlowOk = _fn.CreateBlock();
@@ -3448,8 +3550,8 @@ public sealed partial class MethodLowerer
         }
 
         uint obj = hasFinalizer
-            ? _fn.Call("allocate_finalizable", true, _fn.Icon(NcirType.Ptr, size), _fn.Icon(NcirType.I32, tid))!.Value
-            : _fn.Call("allocate_object", true, _fn.Icon(NcirType.Ptr, size), _fn.Icon(NcirType.I32, tid),
+            ? _fn.Call("allocate_finalizable", true, _fn.Icon(NcirType.Ptr, size), tidVal)!.Value
+            : _fn.Call("allocate_object", true, _fn.Icon(NcirType.Ptr, size), tidVal,
                 _fn.Icon(NcirType.I32, containsRefs ? 1 : 0))!.Value;
         var gbOom = _fn.CreateBlock();
         var gbOk = _fn.CreateBlock();
@@ -3543,6 +3645,50 @@ public sealed partial class MethodLowerer
 
         _fn.SwitchToBlock(bCheck);
         uint ok = _fn.Call("is_assignable", true, objPtr, _fn.Icon(NcirType.I32, targetTid))!.Value;
+        _fn.DefVar(resVar, _fn.Select(ok, objPtr, _fn.Icon(NcirType.Ptr, 0)));
+        _fn.Jump(bDone);
+
+        _fn.SwitchToBlock(bDone);
+        return _fn.UseVar(resVar);
+    }
+
+    private void EmitCastCheckDynamic(uint objPtr, uint targetTidVal, List<StackItem> stack)
+    {
+        var bNonNull = _fn.CreateBlock();
+        var bDone = _fn.CreateBlock();
+        _fn.BrIf(_fn.ICmp("eq", objPtr, _fn.Icon(NcirType.Ptr, 0)), bDone, bNonNull);
+
+        _fn.SwitchToBlock(bNonNull);
+        var bCheck = _fn.CreateBlock();
+        _fn.BrIf(_fn.ICmp("eq", targetTidVal, _fn.Icon(NcirType.I32, 0)), bDone, bCheck);
+
+        _fn.SwitchToBlock(bCheck);
+        uint ok = _fn.Call("is_assignable", true, objPtr, targetTidVal)!.Value;
+        var bFail = _fn.CreateBlock();
+        _fn.BrIf(ok, bDone, bFail);
+
+        _fn.SwitchToBlock(bFail);
+        if (_ehRegions.Length > 0) FlushLiveStackRoots(stack);
+        _fn.Call(_ctx.GetColdThrowHelper("System.InvalidCastException"), false);
+        _fn.Trap(48);
+
+        _fn.SwitchToBlock(bDone);
+    }
+
+    private uint EmitIsInstDynamic(uint objPtr, uint targetTidVal)
+    {
+        uint resVar = _fn.DeclareVar(NcirType.Ptr);
+        var bNull = _fn.CreateBlock();
+        var bCheck = _fn.CreateBlock();
+        var bDone = _fn.CreateBlock();
+        _fn.BrIf(_fn.ICmp("eq", objPtr, _fn.Icon(NcirType.Ptr, 0)), bNull, bCheck);
+
+        _fn.SwitchToBlock(bNull);
+        _fn.DefVar(resVar, _fn.Icon(NcirType.Ptr, 0));
+        _fn.Jump(bDone);
+
+        _fn.SwitchToBlock(bCheck);
+        uint ok = _fn.Call("is_assignable", true, objPtr, targetTidVal)!.Value;
         _fn.DefVar(resVar, _fn.Select(ok, objPtr, _fn.Icon(NcirType.Ptr, 0)));
         _fn.Jump(bDone);
 

@@ -661,4 +661,100 @@ public class FrontendUnitTests
         Assert.Contains(allInsts, ins => ins.Op == NcirOp.Call && ins.Str == "netcrane_thread_start");
         Assert.Contains(world.ReachableMethods, m => m.Name == "RunThreadByHandle");
     }
+
+    private sealed class CanonAlpha { public string Tag = "A"; }
+    private sealed class CanonBeta { public string Tag = "B"; }
+    private sealed class CanonGamma { public string Tag = "G"; }
+
+    private class CanonBox<T>
+    {
+        private T _value;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public CanonBox(T v) { _value = v; }
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public T Get() => _value;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public void Set(T v) { _value = v; }
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public string TypeName() => typeof(T).Name;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public T[] MakeArr(int n) => new T[n];
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public bool IsMatch(object o) => o is T;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public CanonBox<T> CloneBox() => new CanonBox<T>(_value);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static T[] MakeArrStatic<T>(int n) => new T[n];
+
+    internal static int CanonicalGenericsEntry()
+    {
+        var a = new CanonBox<CanonAlpha>(new CanonAlpha());
+        var b = new CanonBox<CanonBeta>(new CanonBeta());
+        var g = new CanonBox<CanonGamma>(new CanonGamma());
+        var i = new CanonBox<int>(42);
+
+        a.Set(a.Get());
+        b.Set(b.Get());
+        g.Set(g.Get());
+        i.Set(i.Get());
+
+        int score = a.TypeName().Length + b.TypeName().Length + g.TypeName().Length + i.TypeName().Length;
+        score += a.MakeArr(2).Length + b.MakeArr(3).Length + g.MakeArr(4).Length + i.MakeArr(5).Length;
+        score += (a.IsMatch(a.Get()) ? 1 : 0) + (b.IsMatch(b.Get()) ? 1 : 0) + (g.IsMatch(g.Get()) ? 1 : 0);
+        score += a.CloneBox().MakeArr(1).Length + b.CloneBox().MakeArr(1).Length + g.CloneBox().MakeArr(1).Length;
+        score += MakeArrStatic<CanonAlpha>(2).Length + MakeArrStatic<CanonBeta>(3).Length + MakeArrStatic<CanonGamma>(4).Length;
+        return score;
+    }
+
+    [Fact]
+    public void CanonicalSharedGenerics_DeduplicatesRefInstantiationsAndEmitsDictionaries()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(CanonicalGenericsEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        Assert.True(ctx.CanonicalGenerics.DeduplicatedMethodCount >= 12,
+            $"Expected >= 12 deduplicated ref-generic methods, got {ctx.CanonicalGenerics.DeduplicatedMethodCount}");
+        Assert.True(ctx.CanonicalGenerics.HasTypeDictionaries);
+        Assert.True(ctx.Module.DataObjects.ContainsKey(CompilationContext.GenericDictByTypeSymbol));
+
+        // Context-free CanonBox<T>.Get/Set should share with ZERO dictionary overhead
+        var getGroup = ctx.CanonicalGenerics.Groups.Single(g => g.Representative.Name == "Get");
+        Assert.False(getGroup.NeedsDictionary);
+        Assert.Equal(3, getGroup.Members.Count);
+
+        // Dictionary-backed instance methods should use DictFromThis (no extra hidden param)
+        var typeNameGroup = ctx.CanonicalGenerics.Groups.Single(g => g.Representative.Name == "TypeName");
+        Assert.True(typeNameGroup.NeedsDictionary);
+        Assert.True(typeNameGroup.DictFromThis);
+
+        // Static generic method with new T[] should use explicit method dictionary parameter
+        var staticArrGroup = ctx.CanonicalGenerics.Groups.Single(g => g.Representative.Name == "MakeArrStatic");
+        Assert.True(staticArrGroup.NeedsDictionary);
+        Assert.False(staticArrGroup.DictFromThis);
+        Assert.Equal(3, staticArrGroup.Members.Count);
+
+        // Only ONE function body emitted for each shared canonical group
+        Assert.Single(ctx.Module.Functions, f => f.Name == getGroup.CanonicalSymbol);
+        Assert.Single(ctx.Module.Functions, f => f.Name == typeNameGroup.CanonicalSymbol);
+        Assert.Single(ctx.Module.Functions, f => f.Name == staticArrGroup.CanonicalSymbol);
+
+        // Value-type instantiation CanonBox<int>.Get must remain monomorphized (not in canonical group)
+        var intGet = world.ReachableMethods.Single(m => m.Name == "Get" &&
+            m.DeclaringType is DefinedTypeDesc dt && dt.TypeArgs.Length == 1 && dt.TypeArgs[0].Primitive == PrimitiveKind.Int32);
+        Assert.False(ctx.CanonicalGenerics.TryGetGroup(intGet, out _));
+        Assert.Contains(ctx.Module.Functions, f => f.Name == intGet.SymbolName);
+    }
 }

@@ -671,7 +671,7 @@ public static class IntrinsicLowerer
             var ctor = ctx.Universe.GetDeclaredMethods(factoryTarget)
                 .FirstOrDefault(m => m.IsConstructor && m.ParamTypes.Length == 0 && ctx.World.ReachableMethods.Contains(m));
             if (ctor is not null)
-                fn.Call(ctor.SymbolName, false, obj);
+                fn.Call(ctx.GetMethodSymbol(ctor), false, obj);
             uint res = fn.Load(NcirType.Ptr, rf);
             fn.Call("root_frame_leave", false, rf);
             fn.Return(res);
@@ -1253,7 +1253,7 @@ public static class IntrinsicLowerer
                     fn.Icon(NcirType.I32, tid),
                     fn.Icon(NcirType.I32, l.ObjectRefBitmap.Any(b => b) ? 1 : 0))!.Value;
                 var ctor = ctx.Universe.GetDeclaredMethods(dt).FirstOrDefault(m => m.IsConstructor && m.ParamTypes.Length == 0 && ctx.World.ReachableMethods.Contains(m));
-                if (ctor is not null) fn.Call(ctor.SymbolName, false, obj);
+                if (ctor is not null) fn.Call(ctx.GetMethodSymbol(ctor), false, obj);
                 fn.Return(obj);
             }
             return;
