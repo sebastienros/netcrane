@@ -633,11 +633,15 @@ public sealed partial class MethodLowerer
                     {
                         if (!forceSafepointFree && !hasSafepoints)
                         {
-                            var ctor = _u.ResolveMethodEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-                            bool inlineVtCtor = ctor.DeclaringType.IsValueType &&
-                                (InlineIntrinsics.CanInlineDirect(_ctx, ctor) || CanInlineAtCurrentDepth(ctor) ||
-                                 (_ehRegions.Length == 0 && _ctx.NoGcMethods.Contains(ctor)));
-                            if (!inlineVtCtor) hasSafepoints = true;
+                            bool stackAllocObj = _escapeInfo is not null && _escapeInfo.StackAllocOffsets.Contains(ins.Offset);
+                            if (!stackAllocObj)
+                            {
+                                var ctor = _u.ResolveMethodEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
+                                bool inlineVtCtor = ctor.DeclaringType.IsValueType &&
+                                    (InlineIntrinsics.CanInlineDirect(_ctx, ctor) || CanInlineAtCurrentDepth(ctor) ||
+                                     (_ehRegions.Length == 0 && _ctx.NoGcMethods.Contains(ctor)));
+                                if (!inlineVtCtor) hasSafepoints = true;
+                            }
                         }
                         constrainedType = null;
                         break;
@@ -692,7 +696,8 @@ public sealed partial class MethodLowerer
         {
             if (usedLocals.Contains(i))
             {
-                _localStorage[i] = AllocateStorage(_localTypes[i], isArg: false, argParamVar: 0, addrTaken: addrTakenLocals.Contains(i));
+                bool stackOnly = _escapeInfo is not null && _escapeInfo.StackOnlyLocals.Contains(i);
+                _localStorage[i] = AllocateStorage(_localTypes[i], isArg: false, argParamVar: 0, addrTaken: addrTakenLocals.Contains(i), forceNoRoot: stackOnly);
             }
         }
 

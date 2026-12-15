@@ -462,4 +462,125 @@ public class FrontendUnitTests
             f.Name.StartsWith("nc_vdisp_", StringComparison.Ordinal) &&
             f.Blocks.Any(b => b.Insts.Any(ins => ins.Op == NcirOp.Load && ins.Aux == (byte)NcirMemFlags.RodataTable)));
     }
+
+    internal sealed class NonEscapingCounter
+    {
+        public int A;
+        public int B;
+        public NonEscapingCounter(int a, int b) { A = a; B = b; }
+        public int Sum() => A + B;
+    }
+
+    internal static int EscapeAnalysisEntry(int n)
+    {
+        int total = 0;
+        for (int i = 0; i < n; i++)
+        {
+            var c = new NonEscapingCounter(i, i + 1);
+            total += c.Sum();
+        }
+        return total;
+    }
+
+    internal static int SmallNewArrAndBarrierElisionEntry()
+    {
+        var arr = new string[4];
+        arr[0] = "hello";
+        arr[1] = null!;
+        return arr.Length;
+    }
+
+    internal static string StackTraceEntry()
+    {
+        try
+        {
+            ThrowInner();
+            return "";
+        }
+        catch (InvalidOperationException ex)
+        {
+            return ex.StackTrace ?? "";
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void ThrowInner() => throw new InvalidOperationException("boom");
+
+    [Fact]
+    public void EscapeAnalysis_StackAllocatesNonEscapingObjectsWithZeroHeapCalls()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(EscapeAnalysisEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasmGen).Analyze(entry);
+        Assert.False(world.NeedsStackTraces);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasmGen, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        Assert.True(ctx.StackAllocatedObjectCount >= 1, "Expected NonEscapingCounter to be stack-allocated by EscapeAnalyzer");
+        var entryFn = ctx.Module.Functions.Single(f => f.Name == entry.SymbolName);
+        Assert.DoesNotContain(entryFn.Blocks.SelectMany(b => b.Insts),
+            ins => ins.Op == NcirOp.Call && ins.Str is "allocate_object_fallback" or "allocate_object" or "root_frame_enter");
+        Assert.DoesNotContain(ctx.Module.DataObjects.Keys, k => k == CompilationContext.StackTraceTableSymbol);
+    }
+
+    [Fact]
+    public void SmallNewArrAndBarrierElision_UsesInlineBumpRunAndSkipsRedundantWriteBarriers()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(SmallNewArrAndBarrierElisionEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasmGen).Analyze(entry);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasmGen, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        var entryFn = ctx.Module.Functions.Single(f => f.Name == entry.SymbolName);
+        var allInsts = entryFn.Blocks.SelectMany(b => b.Insts).ToList();
+        Assert.Contains(allInsts, ins => ins.Op == NcirOp.GlobalAddr && ins.Str == "collector_allocation_runs");
+        // Storing immortal string literal & null into freshly allocated young array must elide ALL card-table barriers!
+        Assert.DoesNotContain(allInsts, ins => ins.Op == NcirOp.GlobalAddr && ins.Str == "netwasm_gc_card_directory");
+    }
+
+    [Fact]
+    public void PayForPlayStackTraces_EmitsSymbolTableAndFrameHooksOnlyWhenObserved()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(StackTraceEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+        Assert.True(world.NeedsStackTraces);
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        Assert.True(ctx.StackTraceMethodCount >= 2);
+        Assert.True(ctx.Module.DataObjects.ContainsKey(CompilationContext.StackTraceTableSymbol));
+        Assert.True(ctx.Module.DataObjects.ContainsKey(CompilationContext.StackTraceCharsSymbol));
+        var throwInner = world.ReachableMethods.Single(m => m.Name == nameof(ThrowInner));
+        var throwFn = ctx.Module.Functions.Single(f => f.Name == throwInner.SymbolName);
+        Assert.Contains(throwFn.Blocks.SelectMany(b => b.Insts), ins => ins.Op == NcirOp.Call && ins.Str == "stack_trace_frame_enter");
+        var entryFn = ctx.Module.Functions.Single(f => f.Name == entry.SymbolName);
+        Assert.Contains(entryFn.Blocks.SelectMany(b => b.Insts), ins => ins.Op == NcirOp.Call && ins.Str == "stack_trace_frame_enter");
+        Assert.Contains(entryFn.Blocks.SelectMany(b => b.Insts), ins => ins.Op == NcirOp.Call && ins.Str == "stack_trace_frame_leave");
+    }
 }

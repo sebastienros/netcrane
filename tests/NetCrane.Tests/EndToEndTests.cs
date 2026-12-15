@@ -162,4 +162,69 @@ public class EndToEndTests
             if (File.Exists(bin)) File.Delete(bin);
         }
     }
+
+    [Fact]
+    public void StackTracesAndEscapeAnalysis_WorkEndToEnd()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"nc_w3_e2e_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        string srcPath = Path.Combine(tmpDir, "Program.cs");
+        string exeExt = OperatingSystem.IsWindows() ? ".exe" : string.Empty;
+        string binPath = Path.Combine(tmpDir, "app" + exeExt);
+        try
+        {
+            File.WriteAllText(srcPath, """
+                using System;
+                using System.Runtime.CompilerServices;
+
+                sealed class Pair { public int X; public int Y; public Pair(int x, int y) { X = x; Y = y; } public int Sum() => X + Y; }
+
+                class Program
+                {
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    static void DeepThrower() => throw new InvalidOperationException("boom-w3");
+
+                    [MethodImpl(MethodImplOptions.NoInlining)]
+                    static void MiddleFrame() => DeepThrower();
+
+                    static int Main()
+                    {
+                        long total = 0;
+                        for (int i = 0; i < 10000; i++)
+                        {
+                            var p = new Pair(i, i + 1);
+                            total += p.Sum();
+                        }
+                        var arr = new int[4];
+                        arr[0] = 10; arr[1] = 20; arr[2] = 30; arr[3] = 40;
+                        string s = "sum=" + total + ",arr=" + (arr[0] + arr[1] + arr[2] + arr[3]);
+                        Console.WriteLine(s);
+                        try
+                        {
+                            MiddleFrame();
+                        }
+                        catch (InvalidOperationException ex)
+                        {
+                            Console.WriteLine("TRACE:" + ex.StackTrace);
+                        }
+                        return 0;
+                    }
+                }
+                """);
+
+            string cli = ResolveCliPath(FindRepoRoot());
+            var (crc, cstdout, cstderr) = Run(cli, srcPath, "--gc", "netwasmgen", "-o", binPath);
+            Assert.True(crc == 0, $"Compile failed ({crc}):\n{cstdout}\n{cstderr}");
+
+            var (rc, stdout, stderr) = Run(binPath);
+            Assert.True(rc == 0, $"Run failed ({rc}):\n{stdout}\n{stderr}");
+            Assert.Contains("sum=100000000,arr=100", stdout);
+            Assert.Contains("DeepThrower", stdout);
+            Assert.Contains("MiddleFrame", stdout);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
 }

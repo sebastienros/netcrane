@@ -37,6 +37,8 @@ public sealed class ClosedWorld
     public bool NeedsRuntimeTypeObjects { get; init; }
     /// <summary>True when entry point accepts string[] args and actually reads parameter 0.</summary>
     public bool EntryPointUsesArgs { get; init; }
+    /// <summary>True only when Exception.StackTrace / Exception.ToString / Environment.StackTrace / StackTrace is reachable.</summary>
+    public bool NeedsStackTraces { get; init; }
 }
 
 public sealed class ReachabilityAnalyzer
@@ -58,6 +60,7 @@ public sealed class ReachabilityAnalyzer
     private readonly Dictionary<MethodDesc, MethodTrimInfo> _trimInfos = new();
     private bool _needsRuntimeTypeObjects;
     private bool _entryPointUsesArgs;
+    private bool _needsStackTraces;
 
     private readonly Queue<MethodDesc> _methodWorklist = new();
     private readonly Queue<TypeDesc> _allocatedWorklist = new();
@@ -175,7 +178,8 @@ public sealed class ReachabilityAnalyzer
             DelegateMethodIds = delIds,
             MethodTrimInfos = _trimInfos,
             NeedsRuntimeTypeObjects = _needsRuntimeTypeObjects,
-            EntryPointUsesArgs = _entryPointUsesArgs
+            EntryPointUsesArgs = _entryPointUsesArgs,
+            NeedsStackTraces = _needsStackTraces
         };
     }
 
@@ -295,6 +299,17 @@ public sealed class ReachabilityAnalyzer
         if (m.DeclaringType.ContainsGenericParameters || m.MethodTypeArgs.Any(t => t.ContainsGenericParameters))
             return;
         if (!_reachableMethods.Add(m)) return;
+
+        if (!_needsStackTraces)
+        {
+            string declName = m.DeclaringType is DefinedTypeDesc mdt ? mdt.BaseFullName : m.DeclaringType.FullName;
+            if ((declName == "System.Exception" && m.Name is "get_StackTrace" or "get_CapturedStackTrace" or "ToString") ||
+                (declName == "System.Environment" && m.Name == "get_StackTrace") ||
+                declName == "System.Diagnostics.StackTrace")
+            {
+                _needsStackTraces = true;
+            }
+        }
 
         MarkTypeReachable(m.DeclaringType);
         MarkTypeReachable(m.ReturnType);

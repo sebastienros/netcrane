@@ -53,6 +53,12 @@ public sealed partial class MethodLowerer
     // Per-instruction temp struct buffers (allocated once at prologue)
     private readonly Dictionary<int, StructBuf> _tempStructBufs = new();
 
+    // Wave 3: Escape analysis stack allocations, fresh-young write-barrier tracking, and pay-for-play stack traces
+    private MethodEscapeInfo? _escapeInfo;
+    private readonly Dictionary<int, uint> _stackAllocSlots = new();
+    private readonly HashSet<int> _freshYoungLocals = new();
+    private int _stackTraceMethodId;
+
     // Exception handling groups
     private readonly List<TryGroup> _tryGroups = new();
     private readonly Dictionary<int, List<TryGroup>> _tryEntriesByOffset = new();
@@ -100,7 +106,17 @@ public sealed partial class MethodLowerer
         public List<int> FinallyLeaveTargets { get; } = new();
     }
 
-    private readonly record struct StackItem(uint Val, TypeDesc Type);
+    [Flags]
+    private enum ValueHints : byte
+    {
+        None = 0,
+        KnownNull = 1,
+        ImmortalStatic = 2,
+        FreshYoung = 4,
+        StackAllocated = 8
+    }
+
+    private readonly record struct StackItem(uint Val, TypeDesc Type, long? ConstInt = null, ValueHints Hints = ValueHints.None);
 
     public static void LowerMethod(CompilationContext ctx, MethodDesc method)
     {
@@ -190,7 +206,7 @@ public sealed partial class MethodLowerer
         }
     }
 
-    private VarStorage AllocateStorage(TypeDesc ty, bool isArg, uint argParamVar, bool addrTaken)
+    private VarStorage AllocateStorage(TypeDesc ty, bool isArg, uint argParamVar, bool addrTaken, bool forceNoRoot = false)
     {
         if (ty.IsStruct)
         {
@@ -205,7 +221,7 @@ public sealed partial class MethodLowerer
             };
         }
 
-        if (_hasSafepoints && (ty.IsReferenceType || ty.IsByRef))
+        if (_hasSafepoints && !forceNoRoot && (ty.IsReferenceType || ty.IsByRef))
         {
             int slot = _rootSlotCount++;
             if (_ehRegions.Length == 0 && !addrTaken)
@@ -255,6 +271,32 @@ public sealed partial class MethodLowerer
         BuildBasicBlocks();
         AnalyzeStackTypes();
         AnalyzeBasicBlockPeepholes();
+
+        // Intra-procedural escape analysis for stack-allocating small non-escaping objects
+        if (_ehRegions.Length == 0 && _trimInfo is not null)
+        {
+            _escapeInfo = EscapeAnalyzer.Analyze(_ctx, _method, _insts, _trimInfo, _argTypes, _localTypes, _genCtx, hasExceptionRegions: false);
+            if (_escapeInfo.HasStackAllocs)
+            {
+                foreach (var ins in _insts)
+                {
+                    if (_escapeInfo.StackAllocOffsets.Contains(ins.Offset))
+                    {
+                        var ctor = _u.ResolveMethodEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
+                        int alignedSz = TargetLayoutEngine.AlignUp(_ctx.Layout.GetLayout(ctor.DeclaringType).ObjectSize, 8);
+                        _stackAllocSlots[ins.Offset] = _fn.CreateStackSlot((uint)alignedSz, 3);
+                        _ctx.StackAllocatedObjectCount++;
+                    }
+                }
+            }
+        }
+
+        // Pay-for-play stack trace frame ID (0 when stack traces are never observed)
+        if (_ctx.World.NeedsStackTraces && !_isInlined)
+        {
+            _stackTraceMethodId = _ctx.GetOrAssignStackTraceMethodId(_method);
+        }
+
         ComputeSafepointsAndAllocateStorage(forceSafepointFree: false);
 
         // Reserve exact temp root slots needed across safepoints
@@ -933,14 +975,20 @@ public sealed partial class MethodLowerer
 
     private void EmitPrologue()
     {
+        // 0. Pay-for-play stack trace frame push (zero code emitted unless NeedsStackTraces is true)
+        if (_stackTraceMethodId > 0)
+        {
+            _fn.Call("stack_trace_frame_enter", false, _fn.Icon(NcirType.I32, _stackTraceMethodId));
+        }
+
         // 1. Enter shadow root frame if needed (inline arena bump fast path, cold fallback on chunk boundary)
         if (_rootSlotCount > 0)
         {
             _rootFrameVar = _fn.DeclareVar(NcirType.Ptr);
             int slotBytes = _rootSlotCount * 8;
             uint arena = _fn.GlobalAddr("root_frame_arena");
-            uint cur = _fn.Load(NcirType.Ptr, arena, 8);
-            uint lim = _fn.Load(NcirType.Ptr, arena, 16);
+            uint cur = _fn.Load(NcirType.Ptr, arena, 8, NcirMemFlags.NoTrap);
+            uint lim = _fn.Load(NcirType.Ptr, arena, 16, NcirMemFlags.NoTrap);
             uint avail = _fn.BinOp("i_sub", lim, cur);
             var bFast = _fn.CreateBlock();
             var bSlow = _fn.CreateBlock();
@@ -948,7 +996,7 @@ public sealed partial class MethodLowerer
             _fn.BrIf(_fn.ICmp("uge", avail, _fn.Icon(NcirType.Ptr, slotBytes)), bFast, bSlow);
 
             _fn.SwitchToBlock(bFast);
-            _fn.Store(_fn.BinOp("i_add", cur, _fn.Icon(NcirType.Ptr, slotBytes)), arena, 8);
+            _fn.Store(_fn.BinOp("i_add", cur, _fn.Icon(NcirType.Ptr, slotBytes)), arena, 8, NcirMemFlags.NoTrap);
             _fn.DefVar(_rootFrameVar.Value, cur);
             _fn.Jump(bDone);
 
@@ -1006,7 +1054,7 @@ public sealed partial class MethodLowerer
             }
             else if (st.IsRootSlot)
             {
-                _fn.Store(paramVal, _fn.UseVar(_rootFrameVar!.Value), st.RootSlotIndex * 8);
+                _fn.Store(paramVal, _fn.UseVar(_rootFrameVar!.Value), st.RootSlotIndex * 8, NcirMemFlags.NoTrap);
             }
             else if (st.IsStackSlot)
             {
@@ -1041,14 +1089,14 @@ public sealed partial class MethodLowerer
         {
             uint frame = _fn.UseVar(_rootFrameVar.Value);
             uint arena = _fn.GlobalAddr("root_frame_arena");
-            uint begin = _fn.Load(NcirType.Ptr, arena, 24);
+            uint begin = _fn.Load(NcirType.Ptr, arena, 24, NcirMemFlags.NoTrap);
             var bSlow = _fn.CreateBlock();
             var bFast = _fn.CreateBlock();
             var bDone = _fn.CreateBlock();
             _fn.BrIf(_fn.ICmp("eq", frame, begin), bSlow, bFast);
 
             _fn.SwitchToBlock(bFast);
-            _fn.Store(frame, arena, 8);
+            _fn.Store(frame, arena, 8, NcirMemFlags.NoTrap);
             _fn.Jump(bDone);
 
             _fn.SwitchToBlock(bSlow);
@@ -1056,6 +1104,10 @@ public sealed partial class MethodLowerer
             _fn.Jump(bDone);
 
             _fn.SwitchToBlock(bDone);
+        }
+        if (_stackTraceMethodId > 0)
+        {
+            _fn.Call("stack_trace_frame_leave", false, _fn.Icon(NcirType.I32, _stackTraceMethodId));
         }
     }
 
@@ -1138,8 +1190,22 @@ public sealed partial class MethodLowerer
         return false;
     }
 
+    private void InvalidateFreshYoung(List<StackItem> stack)
+    {
+        _freshYoungLocals.Clear();
+        for (int i = 0; i < stack.Count; i++)
+        {
+            var item = stack[i];
+            if ((item.Hints & ValueHints.FreshYoung) != 0 && (item.Hints & ValueHints.StackAllocated) == 0)
+            {
+                stack[i] = item with { Hints = item.Hints & ~ValueHints.FreshYoung };
+            }
+        }
+    }
+
     private void FlushLiveStackRoots(List<StackItem> stack, bool includeSsaRoots = true)
     {
+        InvalidateFreshYoung(stack);
         if (!_rootFrameVar.HasValue) return;
         bool hasSsa = includeSsaRoots && _ssaRootVars.Count > 0;
         if (!hasSsa && stack.Count == 0) return;
@@ -1149,15 +1215,15 @@ public sealed partial class MethodLowerer
             for (int i = 0; i < _ssaRootVars.Count; i++)
             {
                 var (ssaVar, slot) = _ssaRootVars[i];
-                _fn.Store(_fn.UseVar(ssaVar), rf, slot * 8);
+                _fn.Store(_fn.UseVar(ssaVar), rf, slot * 8, NcirMemFlags.NoTrap);
             }
         }
         for (int i = 0; i < stack.Count; i++)
         {
             var t = stack[i].Type;
-            if (t.IsReferenceType || t.IsByRef)
+            if ((t.IsReferenceType || t.IsByRef) && (stack[i].Hints & ValueHints.StackAllocated) == 0)
             {
-                _fn.Store(stack[i].Val, rf, (_tempRootBase + i) * 8);
+                _fn.Store(stack[i].Val, rf, (_tempRootBase + i) * 8, NcirMemFlags.NoTrap);
             }
         }
     }
@@ -1174,19 +1240,19 @@ public sealed partial class MethodLowerer
             for (int i = 0; i < _ssaRootVars.Count; i++)
             {
                 var (ssaVar, slot) = _ssaRootVars[i];
-                uint reloaded = _fn.Load(NcirType.Ptr, rf, slot * 8);
+                uint reloaded = _fn.Load(NcirType.Ptr, rf, slot * 8, NcirMemFlags.NoTrap);
                 _fn.DefVar(ssaVar, reloaded);
-                _fn.Store(zero, rf, slot * 8);
+                _fn.Store(zero, rf, slot * 8, NcirMemFlags.NoTrap);
             }
         }
         for (int i = 0; i < stack.Count; i++)
         {
             var t = stack[i].Type;
-            if (t.IsReferenceType || t.IsByRef)
+            if ((t.IsReferenceType || t.IsByRef) && (stack[i].Hints & ValueHints.StackAllocated) == 0)
             {
-                uint reloaded = _fn.Load(NcirType.Ptr, rf, (_tempRootBase + i) * 8);
+                uint reloaded = _fn.Load(NcirType.Ptr, rf, (_tempRootBase + i) * 8, NcirMemFlags.NoTrap);
                 stack[i] = new StackItem(reloaded, t);
-                _fn.Store(zero, rf, (_tempRootBase + i) * 8);
+                _fn.Store(zero, rf, (_tempRootBase + i) * 8, NcirMemFlags.NoTrap);
             }
         }
     }
@@ -1198,9 +1264,9 @@ public sealed partial class MethodLowerer
         for (int i = 0; i < items.Length; i++)
         {
             var t = items[i].Type;
-            if (t.IsReferenceType || t.IsByRef)
+            if ((t.IsReferenceType || t.IsByRef) && (items[i].Hints & ValueHints.StackAllocated) == 0)
             {
-                _fn.Store(items[i].Val, rf, (baseSlot + i) * 8);
+                _fn.Store(items[i].Val, rf, (baseSlot + i) * 8, NcirMemFlags.NoTrap);
             }
         }
     }
@@ -1213,11 +1279,11 @@ public sealed partial class MethodLowerer
         for (int i = 0; i < items.Length; i++)
         {
             var t = items[i].Type;
-            if (t.IsReferenceType || t.IsByRef)
+            if ((t.IsReferenceType || t.IsByRef) && (items[i].Hints & ValueHints.StackAllocated) == 0)
             {
-                uint reloaded = _fn.Load(NcirType.Ptr, rf, (baseSlot + i) * 8);
+                uint reloaded = _fn.Load(NcirType.Ptr, rf, (baseSlot + i) * 8, NcirMemFlags.NoTrap);
                 items[i] = new StackItem(reloaded, t);
-                _fn.Store(zero, rf, (baseSlot + i) * 8);
+                _fn.Store(zero, rf, (baseSlot + i) * 8, NcirMemFlags.NoTrap);
             }
         }
     }
@@ -1265,6 +1331,7 @@ public sealed partial class MethodLowerer
     {
         var blk = _ilOffsetToBlock[leader];
         _fn.SwitchToBlock(blk);
+        _freshYoungLocals.Clear();
 
         // Reconstruct live evaluation stack from entry stack vars
         var stack = new List<StackItem>();
@@ -1415,7 +1482,7 @@ public sealed partial class MethodLowerer
     private uint LoadVarStorage(VarStorage st)
     {
         if (st.Type.IsStruct) return GetStorageAddress(st);
-        if (st.IsRootSlot) return _fn.Load(NcirType.Ptr, _fn.UseVar(_rootFrameVar!.Value), st.RootSlotIndex * 8);
+        if (st.IsRootSlot) return _fn.Load(NcirType.Ptr, _fn.UseVar(_rootFrameVar!.Value), st.RootSlotIndex * 8, NcirMemFlags.NoTrap);
         if (st.IsStackSlot) return IntrinsicLowerer.EmitLoadTyped(_fn, st.Type, _fn.StackAddr(st.StackSlot));
         return _fn.UseVar(st.SsaVar);
     }
@@ -1430,7 +1497,7 @@ public sealed partial class MethodLowerer
         }
         else if (st.IsRootSlot)
         {
-            _fn.Store(CoerceScalar(val.Val, val.Type, st.Type), _fn.UseVar(_rootFrameVar!.Value), st.RootSlotIndex * 8);
+            _fn.Store(CoerceScalar(val.Val, val.Type, st.Type), _fn.UseVar(_rootFrameVar!.Value), st.RootSlotIndex * 8, NcirMemFlags.NoTrap);
         }
         else if (st.IsStackSlot)
         {
@@ -1440,6 +1507,23 @@ public sealed partial class MethodLowerer
         {
             _fn.DefVar(st.SsaVar, CoerceScalar(val.Val, val.Type, st.Type));
         }
+    }
+
+    private StackItem LoadLocalWithHints(int index)
+    {
+        ValueHints hints = ValueHints.None;
+        if (_freshYoungLocals.Contains(index)) hints |= ValueHints.FreshYoung;
+        if (_escapeInfo is not null && _escapeInfo.StackOnlyLocals.Contains(index)) hints |= ValueHints.StackAllocated | ValueHints.FreshYoung;
+        return new StackItem(LoadVarStorage(_localStorage[index]!), _localTypes[index], Hints: hints);
+    }
+
+    private void StoreLocalWithHints(int index, StackItem val)
+    {
+        StoreVarStorage(_localStorage[index]!, val);
+        if ((val.Hints & (ValueHints.FreshYoung | ValueHints.StackAllocated)) != 0)
+            _freshYoungLocals.Add(index);
+        else
+            _freshYoungLocals.Remove(index);
     }
 
     private uint CoerceScalar(uint val, TypeDesc fromTy, TypeDesc toTy)
@@ -1490,37 +1574,38 @@ public sealed partial class MethodLowerer
             case IlOpCode.Starg_S: case IlOpCode.Starg:
                 StoreVarStorage(_argStorage[ins.Int32Operand], Pop(stack)); break;
 
-            case IlOpCode.Ldloc_0: stack.Add(new(LoadVarStorage(_localStorage[0]!), _localTypes[0])); break;
-            case IlOpCode.Ldloc_1: stack.Add(new(LoadVarStorage(_localStorage[1]!), _localTypes[1])); break;
-            case IlOpCode.Ldloc_2: stack.Add(new(LoadVarStorage(_localStorage[2]!), _localTypes[2])); break;
-            case IlOpCode.Ldloc_3: stack.Add(new(LoadVarStorage(_localStorage[3]!), _localTypes[3])); break;
+            case IlOpCode.Ldloc_0: stack.Add(LoadLocalWithHints(0)); break;
+            case IlOpCode.Ldloc_1: stack.Add(LoadLocalWithHints(1)); break;
+            case IlOpCode.Ldloc_2: stack.Add(LoadLocalWithHints(2)); break;
+            case IlOpCode.Ldloc_3: stack.Add(LoadLocalWithHints(3)); break;
             case IlOpCode.Ldloc_S: case IlOpCode.Ldloc:
-                stack.Add(new(LoadVarStorage(_localStorage[ins.Int32Operand]!), _localTypes[ins.Int32Operand])); break;
+                stack.Add(LoadLocalWithHints(ins.Int32Operand)); break;
             case IlOpCode.Ldloca_S: case IlOpCode.Ldloca:
+                _freshYoungLocals.Remove(ins.Int32Operand);
                 stack.Add(new(GetStorageAddress(_localStorage[ins.Int32Operand]!), _u.MakeByRef(_localTypes[ins.Int32Operand]))); break;
-            case IlOpCode.Stloc_0: StoreVarStorage(_localStorage[0]!, Pop(stack)); break;
-            case IlOpCode.Stloc_1: StoreVarStorage(_localStorage[1]!, Pop(stack)); break;
-            case IlOpCode.Stloc_2: StoreVarStorage(_localStorage[2]!, Pop(stack)); break;
-            case IlOpCode.Stloc_3: StoreVarStorage(_localStorage[3]!, Pop(stack)); break;
+            case IlOpCode.Stloc_0: StoreLocalWithHints(0, Pop(stack)); break;
+            case IlOpCode.Stloc_1: StoreLocalWithHints(1, Pop(stack)); break;
+            case IlOpCode.Stloc_2: StoreLocalWithHints(2, Pop(stack)); break;
+            case IlOpCode.Stloc_3: StoreLocalWithHints(3, Pop(stack)); break;
             case IlOpCode.Stloc_S: case IlOpCode.Stloc:
-                StoreVarStorage(_localStorage[ins.Int32Operand]!, Pop(stack)); break;
+                StoreLocalWithHints(ins.Int32Operand, Pop(stack)); break;
 
             // --- Constants ---
-            case IlOpCode.Ldnull: stack.Add(new(_fn.Icon(NcirType.Ptr, 0), _u.ObjectType)); break;
-            case IlOpCode.Ldc_I4_M1: stack.Add(new(_fn.Icon(NcirType.I32, -1), _u.Int32Type)); break;
-            case IlOpCode.Ldc_I4_0: stack.Add(new(_fn.Icon(NcirType.I32, 0), _u.Int32Type)); break;
-            case IlOpCode.Ldc_I4_1: stack.Add(new(_fn.Icon(NcirType.I32, 1), _u.Int32Type)); break;
-            case IlOpCode.Ldc_I4_2: stack.Add(new(_fn.Icon(NcirType.I32, 2), _u.Int32Type)); break;
-            case IlOpCode.Ldc_I4_3: stack.Add(new(_fn.Icon(NcirType.I32, 3), _u.Int32Type)); break;
-            case IlOpCode.Ldc_I4_4: stack.Add(new(_fn.Icon(NcirType.I32, 4), _u.Int32Type)); break;
-            case IlOpCode.Ldc_I4_5: stack.Add(new(_fn.Icon(NcirType.I32, 5), _u.Int32Type)); break;
-            case IlOpCode.Ldc_I4_6: stack.Add(new(_fn.Icon(NcirType.I32, 6), _u.Int32Type)); break;
-            case IlOpCode.Ldc_I4_7: stack.Add(new(_fn.Icon(NcirType.I32, 7), _u.Int32Type)); break;
-            case IlOpCode.Ldc_I4_8: stack.Add(new(_fn.Icon(NcirType.I32, 8), _u.Int32Type)); break;
+            case IlOpCode.Ldnull: stack.Add(new(_fn.Icon(NcirType.Ptr, 0), _u.ObjectType, Hints: ValueHints.KnownNull)); break;
+            case IlOpCode.Ldc_I4_M1: stack.Add(new(_fn.Icon(NcirType.I32, -1), _u.Int32Type, ConstInt: -1)); break;
+            case IlOpCode.Ldc_I4_0: stack.Add(new(_fn.Icon(NcirType.I32, 0), _u.Int32Type, ConstInt: 0)); break;
+            case IlOpCode.Ldc_I4_1: stack.Add(new(_fn.Icon(NcirType.I32, 1), _u.Int32Type, ConstInt: 1)); break;
+            case IlOpCode.Ldc_I4_2: stack.Add(new(_fn.Icon(NcirType.I32, 2), _u.Int32Type, ConstInt: 2)); break;
+            case IlOpCode.Ldc_I4_3: stack.Add(new(_fn.Icon(NcirType.I32, 3), _u.Int32Type, ConstInt: 3)); break;
+            case IlOpCode.Ldc_I4_4: stack.Add(new(_fn.Icon(NcirType.I32, 4), _u.Int32Type, ConstInt: 4)); break;
+            case IlOpCode.Ldc_I4_5: stack.Add(new(_fn.Icon(NcirType.I32, 5), _u.Int32Type, ConstInt: 5)); break;
+            case IlOpCode.Ldc_I4_6: stack.Add(new(_fn.Icon(NcirType.I32, 6), _u.Int32Type, ConstInt: 6)); break;
+            case IlOpCode.Ldc_I4_7: stack.Add(new(_fn.Icon(NcirType.I32, 7), _u.Int32Type, ConstInt: 7)); break;
+            case IlOpCode.Ldc_I4_8: stack.Add(new(_fn.Icon(NcirType.I32, 8), _u.Int32Type, ConstInt: 8)); break;
             case IlOpCode.Ldc_I4_S: case IlOpCode.Ldc_I4:
-                stack.Add(new(_fn.Icon(NcirType.I32, ins.Int32Operand), _u.Int32Type)); break;
+                stack.Add(new(_fn.Icon(NcirType.I32, ins.Int32Operand), _u.Int32Type, ConstInt: ins.Int32Operand)); break;
             case IlOpCode.Ldc_I8:
-                stack.Add(new(_fn.Icon(NcirType.I64, ins.Int64Operand), _u.Int64Type)); break;
+                stack.Add(new(_fn.Icon(NcirType.I64, ins.Int64Operand), _u.Int64Type, ConstInt: ins.Int64Operand)); break;
             case IlOpCode.Ldc_R4:
                 stack.Add(new(_fn.F32Con(ins.FloatOperand), _u.SingleType)); break;
             case IlOpCode.Ldc_R8:
@@ -1529,7 +1614,7 @@ public sealed partial class MethodLowerer
             {
                 string s = _method.Assembly.Reader.GetUserString(MetadataTokens.UserStringHandle(ins.Token));
                 string sym = _ctx.InternStringLiteral(s);
-                stack.Add(new(_fn.GlobalAddr(sym), _u.StringType));
+                stack.Add(new(_fn.GlobalAddr(sym), _u.StringType, Hints: ValueHints.ImmortalStatic));
                 break;
             }
 
@@ -2069,21 +2154,24 @@ public sealed partial class MethodLowerer
             {
                 var val = Pop(stack); var obj = Pop(stack);
                 var fld = _u.ResolveFieldEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-                if (!fld.DeclaringType.IsValueType) EmitNullCheck(obj.Val, stack);
+                bool objIsStack = (obj.Hints & ValueHints.StackAllocated) != 0;
+                if (!fld.DeclaringType.IsValueType && !objIsStack) EmitNullCheck(obj.Val, stack);
                 int off = _ctx.Layout.GetLayout(fld.DeclaringType).GetFieldOffset(fld);
-                bool isFreshYoungThis = _inlineFreshThisVal.HasValue && obj.Val == _inlineFreshThisVal.Value;
+                bool elideBarrier = (_inlineFreshThisVal.HasValue && obj.Val == _inlineFreshThisVal.Value) ||
+                    (obj.Hints & (ValueHints.FreshYoung | ValueHints.StackAllocated)) != 0;
                 if (fld.FieldType.IsStruct)
                 {
                     uint slotAddr = off == 0 ? obj.Val : _fn.BinOp("i_add", obj.Val, _fn.Icon(NcirType.Ptr, off));
                     var l = _ctx.Layout.GetLayout(fld.FieldType);
                     _fn.MemCopy(slotAddr, val.Val, _fn.Icon(NcirType.Ptr, l.StorageSize));
-                    if (_ctx.EmitWriteBarriers && l.ValueContainsReferences && !isFreshYoungThis)
+                    if (_ctx.EmitWriteBarriers && l.ValueContainsReferences && !elideBarrier)
                         _fn.Call("record_reference_writes", false, slotAddr, _fn.Icon(NcirType.Ptr, l.StorageSize));
                 }
                 else
                 {
                     IntrinsicLowerer.EmitStoreTyped(_fn, fld.FieldType, obj.Val, CoerceScalar(val.Val, val.Type, fld.FieldType), off);
-                    if (_ctx.EmitWriteBarriers && (fld.FieldType.IsReferenceType || fld.FieldType.IsByRef) && !isFreshYoungThis)
+                    bool valNeedsBarrier = (val.Hints & (ValueHints.KnownNull | ValueHints.ImmortalStatic)) == 0;
+                    if (_ctx.EmitWriteBarriers && (fld.FieldType.IsReferenceType || fld.FieldType.IsByRef) && !elideBarrier && valNeedsBarrier)
                     {
                         uint slotAddr = off == 0 ? obj.Val : _fn.BinOp("i_add", obj.Val, _fn.Icon(NcirType.Ptr, off));
                         CompilationContext.EmitInlineWriteBarrier(_ctx, _fn, slotAddr);
@@ -2148,6 +2236,119 @@ public sealed partial class MethodLowerer
                 var lenItem = Pop(stack);
                 var el = _u.ResolveTypeEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
                 var arrTy = _u.MakeSzArray(el);
+                int arrTid = _ctx.GetTypeId(arrTy);
+                int elTid = _ctx.GetTypeId(el);
+                int elSz = el.IsValueType ? _ctx.Layout.GetLayout(el).StorageSize : TargetLayoutEngine.PointerSize;
+
+                // Inline bump-run fast path for small fixed-length arrays (bytes < 256 -> zero runtime call, zero root spills!)
+                if (_ctx.HasInlineAllocationRuns && lenItem.ConstInt is >= 0 and <= 224)
+                {
+                    int constLen = (int)lenItem.ConstInt.Value;
+                    int bytes = TargetLayoutEngine.ArrayInlineDataOffset + constLen * elSz +
+                        (constLen == 0 ? TargetLayoutEngine.PointerSize : 0);
+                    int overhead = _ctx.Gc == GcKind.Compact ? 8 : 1;
+                    int slot = (bytes + overhead + 15) & ~15;
+                    if (bytes < 256 && slot <= 256)
+                    {
+                        bool containsRefs = constLen > 0 && (!el.IsValueType || _ctx.Layout.GetLayout(el).ValueContainsReferences);
+                        int runIndex = (slot / 16 - 1) * 2 + (containsRefs ? 1 : 0);
+                        int byteOffset = runIndex * 16;
+
+                        uint arrVar = _fn.DeclareVar(NcirType.Ptr);
+                        uint[]? stackVars = null;
+                        for (int si = 0; si < stack.Count; si++)
+                        {
+                            if ((stack[si].Type.IsReferenceType || stack[si].Type.IsByRef) &&
+                                (stack[si].Hints & ValueHints.StackAllocated) == 0)
+                            {
+                                stackVars ??= new uint[stack.Count];
+                                uint v = _fn.DeclareVar(NcirType.Ptr);
+                                _fn.DefVar(v, stack[si].Val);
+                                stackVars[si] = v;
+                            }
+                        }
+
+                        uint runsPtr = _fn.Load(NcirType.Ptr, _fn.GlobalAddr("collector_allocation_runs"), 0, NcirMemFlags.NoTrap);
+                        uint cur = _fn.Load(NcirType.Ptr, runsPtr, byteOffset, NcirMemFlags.NoTrap);
+                        uint end = _fn.Load(NcirType.Ptr, runsPtr, byteOffset + 8, NcirMemFlags.NoTrap);
+                        uint avail = _fn.BinOp("i_sub", end, cur);
+
+                        var bFast = _fn.CreateBlock();
+                        var bSlow = _fn.CreateBlock();
+                        var bDone = _fn.CreateBlock();
+                        _fn.BrIf(_fn.ICmp("uge", avail, _fn.Icon(NcirType.Ptr, slot)), bFast, bSlow);
+
+                        // Fast path: bump run cursor and write array header (elements are pre-zeroed by run allocator)
+                        _fn.SwitchToBlock(bFast);
+                        _fn.Store(_fn.BinOp("i_add", cur, _fn.Icon(NcirType.Ptr, slot)), runsPtr, byteOffset, NcirMemFlags.NoTrap);
+                        _fn.Store32(_fn.Icon(NcirType.I32, arrTid), cur, 0, NcirMemFlags.NoTrap);
+                        _fn.Store32(_fn.Icon(NcirType.I32, constLen), cur, TargetLayoutEngine.ArrayLengthOffset, NcirMemFlags.NoTrap);
+                        _fn.Store(_fn.BinOp("i_add", cur, _fn.Icon(NcirType.Ptr, TargetLayoutEngine.ArrayInlineDataOffset)),
+                            cur, TargetLayoutEngine.ArrayDataPointerOffset, NcirMemFlags.NoTrap);
+                        _fn.Store32(_fn.Icon(NcirType.I32, elTid), cur, TargetLayoutEngine.ArrayElementTypeIdOffset, NcirMemFlags.NoTrap);
+                        _fn.DefVar(arrVar, cur);
+                        _fn.Jump(bDone);
+
+                        // Cold slow path: flush live roots, call runtime array allocator, reload roots
+                        _fn.SwitchToBlock(bSlow);
+                        FlushLiveStackRoots(stack);
+                        uint slowArr = el.IsValueType
+                            ? _fn.Call("allocate_value_array", true, _fn.Icon(NcirType.I32, constLen),
+                                _fn.Icon(NcirType.I32, arrTid), _fn.Icon(NcirType.I32, elTid), _fn.Icon(NcirType.I32, elSz))!.Value
+                            : _fn.Call("allocate_reference_array", true, _fn.Icon(NcirType.I32, constLen),
+                                _fn.Icon(NcirType.I32, arrTid), _fn.Icon(NcirType.I32, elTid))!.Value;
+                        var bOomFast = _fn.CreateBlock();
+                        var bSlowOk = _fn.CreateBlock();
+                        _fn.BrIf(_fn.ICmp("eq", slowArr, _fn.Icon(NcirType.Ptr, 0)), bOomFast, bSlowOk);
+                        _fn.SwitchToBlock(bOomFast);
+                        _fn.Call(_ctx.GetColdThrowHelper("System.OutOfMemoryException"), false);
+                        _fn.Trap(42);
+
+                        _fn.SwitchToBlock(bSlowOk);
+                        if (_rootFrameVar.HasValue)
+                        {
+                            uint rf = _fn.UseVar(_rootFrameVar.Value);
+                            uint zero = _fn.Icon(NcirType.Ptr, 0);
+                            for (int ri = 0; ri < _ssaRootVars.Count; ri++)
+                            {
+                                var (ssaVar, rslot) = _ssaRootVars[ri];
+                                _fn.DefVar(ssaVar, _fn.Load(NcirType.Ptr, rf, rslot * 8, NcirMemFlags.NoTrap));
+                                _fn.Store(zero, rf, rslot * 8, NcirMemFlags.NoTrap);
+                            }
+                            if (stackVars is not null)
+                            {
+                                for (int si = 0; si < stack.Count; si++)
+                                {
+                                    if ((stack[si].Type.IsReferenceType || stack[si].Type.IsByRef) &&
+                                        (stack[si].Hints & ValueHints.StackAllocated) == 0)
+                                    {
+                                        _fn.DefVar(stackVars[si], _fn.Load(NcirType.Ptr, rf, (_tempRootBase + si) * 8, NcirMemFlags.NoTrap));
+                                        _fn.Store(zero, rf, (_tempRootBase + si) * 8, NcirMemFlags.NoTrap);
+                                    }
+                                }
+                            }
+                        }
+                        _fn.DefVar(arrVar, slowArr);
+                        _fn.Jump(bDone);
+
+                        _fn.SwitchToBlock(bDone);
+                        if (stackVars is not null)
+                        {
+                            for (int si = 0; si < stack.Count; si++)
+                            {
+                                if ((stack[si].Type.IsReferenceType || stack[si].Type.IsByRef) &&
+                                    (stack[si].Hints & ValueHints.StackAllocated) == 0)
+                                {
+                                    stack[si] = new StackItem(_fn.UseVar(stackVars[si]), stack[si].Type);
+                                }
+                            }
+                        }
+                        InvalidateFreshYoung(stack);
+                        stack.Add(new(_fn.UseVar(arrVar), arrTy, Hints: ValueHints.FreshYoung));
+                        break;
+                    }
+                }
+
                 uint len32 = CoerceScalar(lenItem.Val, lenItem.Type, _u.Int32Type);
                 FlushLiveStackRoots(stack);
                 // Negative length -> OverflowException
@@ -2159,12 +2360,9 @@ public sealed partial class MethodLowerer
                 _fn.Trap(41);
                 _fn.SwitchToBlock(bOk);
 
-                int arrTid = _ctx.GetTypeId(arrTy);
-                int elTid = _ctx.GetTypeId(el);
                 uint arr;
                 if (el.IsValueType)
                 {
-                    int elSz = _ctx.Layout.GetLayout(el).StorageSize;
                     arr = _fn.Call("allocate_value_array", true, len32, _fn.Icon(NcirType.I32, arrTid),
                         _fn.Icon(NcirType.I32, elTid), _fn.Icon(NcirType.I32, elSz))!.Value;
                 }
@@ -2181,7 +2379,7 @@ public sealed partial class MethodLowerer
                 _fn.Trap(42);
                 _fn.SwitchToBlock(bAllocated);
                 ReloadAndClearLiveStackRoots(stack);
-                stack.Add(new(arr, arrTy));
+                stack.Add(new(arr, arrTy, Hints: ValueHints.FreshYoung));
                 break;
             }
             case IlOpCode.Ldlen:
@@ -2523,6 +2721,27 @@ public sealed partial class MethodLowerer
                         stack.Add(new(IntrinsicLowerer.EmitLoadTyped(_fn, ctor.DeclaringType, addr), ctor.DeclaringType));
                     }
                 }
+                else if (_stackAllocSlots.TryGetValue(ins.Offset, out uint stackSlot))
+                {
+                    // Escape-analysis-proven non-escaping, safepoint-free object: allocate directly on Cranelift stack!
+                    var layout = _ctx.Layout.GetLayout(ctor.DeclaringType);
+                    int tid = _ctx.GetTypeId(ctor.DeclaringType);
+                    uint obj = _fn.StackAddr(stackSlot);
+                    EmitZeroBytes(obj, TargetLayoutEngine.AlignUp(layout.ObjectSize, 8));
+                    _fn.Store32(_fn.Icon(NcirType.I32, tid), obj, 0, NcirMemFlags.NoTrap);
+
+                    if (CanInlineAtCurrentDepth(ctor))
+                    {
+                        TryInlineCallee(ctor, obj, rawArgs, null, out _, freshNewObjThis: true);
+                    }
+                    else
+                    {
+                        // EscapeAnalyzer guarantees ctor is in NoGcMethods and non-escaping
+                        uint[] callArgs = BuildCallArgs(ctor, obj, rawArgs, null);
+                        _fn.Call(ctor.SymbolName, false, callArgs);
+                    }
+                    stack.Add(new(obj, ctor.DeclaringType, Hints: ValueHints.StackAllocated | ValueHints.FreshYoung));
+                }
                 else
                 {
                     var layout = _ctx.Layout.GetLayout(ctor.DeclaringType);
@@ -2542,34 +2761,37 @@ public sealed partial class MethodLowerer
                         structValPtr: null,
                         out _);
 
+                    ValueHints objHints = ValueHints.None;
                     if (CanInlineAtCurrentDepth(ctor))
                     {
                         // Safepoint-free constructor inlined directly: zero call overhead, zero null checks on fresh `this`, and zero young-object barriers!
                         TryInlineCallee(ctor, obj, rawArgs, null, out _, freshNewObjThis: true);
+                        objHints = ValueHints.FreshYoung;
                     }
                     else if (_ehRegions.Length == 0 && _ctx.NoGcMethods.Contains(ctor))
                     {
                         // Constructor proven non-allocating on returning paths: no root spill/reload needed!
                         uint[] callArgs = BuildCallArgs(ctor, obj, rawArgs, null);
                         _fn.Call(ctor.SymbolName, false, callArgs);
+                        objHints = ValueHints.FreshYoung;
                     }
                     else
                     {
                         // Root deeper stack + newly allocated object while allocating constructor runs
                         FlushLiveStackRoots(stack);
                         int objSlot = _tempRootBase + stack.Count;
-                        if (_rootFrameVar.HasValue) _fn.Store(obj, _fn.UseVar(_rootFrameVar.Value), objSlot * 8);
+                        if (_rootFrameVar.HasValue) _fn.Store(obj, _fn.UseVar(_rootFrameVar.Value), objSlot * 8, NcirMemFlags.NoTrap);
                         uint[] callArgs = BuildCallArgs(ctor, obj, rawArgs, null);
                         _fn.Call(ctor.SymbolName, false, callArgs);
                         if (_rootFrameVar.HasValue)
                         {
                             uint rf = _fn.UseVar(_rootFrameVar.Value);
-                            obj = _fn.Load(NcirType.Ptr, rf, objSlot * 8);
-                            _fn.Store(_fn.Icon(NcirType.Ptr, 0), rf, objSlot * 8);
+                            obj = _fn.Load(NcirType.Ptr, rf, objSlot * 8, NcirMemFlags.NoTrap);
+                            _fn.Store(_fn.Icon(NcirType.Ptr, 0), rf, objSlot * 8, NcirMemFlags.NoTrap);
                         }
                         ReloadAndClearLiveStackRoots(stack);
                     }
-                    stack.Add(new(obj, ctor.DeclaringType));
+                    stack.Add(new(obj, ctor.DeclaringType, Hints: objHints));
                 }
                 break;
             }
@@ -2580,13 +2802,13 @@ public sealed partial class MethodLowerer
                 var target = _u.ResolveMethodEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
                 if (constrainedType is null && CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _ctx.Layout, _ctx.Gc, target, out long constVal))
                 {
-                    stack.Add(new(_fn.Icon(NcirType.I32, constVal), target.ReturnType));
+                    stack.Add(new(_fn.Icon(NcirType.I32, constVal), target.ReturnType, ConstInt: constVal));
                     break;
                 }
                 if (constrainedType is null && CompileTimeConstants.TryEvalConstantStringCall(_u, _ctx.Layout, _ctx.Gc, target, out string constStr))
                 {
                     string strSym = _ctx.InternStringLiteral(constStr);
-                    stack.Add(new(_fn.GlobalAddr(strSym), _u.StringType));
+                    stack.Add(new(_fn.GlobalAddr(strSym), _u.StringType, Hints: ValueHints.ImmortalStatic));
                     break;
                 }
 
@@ -2951,7 +3173,10 @@ public sealed partial class MethodLowerer
         var val = Pop(stack); var idx = Pop(stack); var arr = Pop(stack);
         uint addr = EmitArrayElementAddress(arr.Val, idx, elemSize, stack);
         IntrinsicLowerer.EmitStoreTyped(_fn, elemType, addr, CoerceScalar(val.Val, val.Type, elemType));
-        if (_ctx.EmitWriteBarriers && isRef) CompilationContext.EmitInlineWriteBarrier(_ctx, _fn, addr);
+        bool needsBarrier = isRef &&
+            (arr.Hints & (ValueHints.FreshYoung | ValueHints.StackAllocated)) == 0 &&
+            (val.Hints & (ValueHints.KnownNull | ValueHints.ImmortalStatic)) == 0;
+        if (_ctx.EmitWriteBarriers && needsBarrier) CompilationContext.EmitInlineWriteBarrier(_ctx, _fn, addr);
     }
 
     /// <summary>
@@ -2986,7 +3211,8 @@ public sealed partial class MethodLowerer
             uint[]? stackVars = null;
             for (int i = 0; i < stack.Count; i++)
             {
-                if (stack[i].Type.IsReferenceType || stack[i].Type.IsByRef)
+                if ((stack[i].Type.IsReferenceType || stack[i].Type.IsByRef) &&
+                    (stack[i].Hints & ValueHints.StackAllocated) == 0)
                 {
                     stackVars ??= new uint[stack.Count];
                     uint v = _fn.DeclareVar(NcirType.Ptr);
@@ -2999,7 +3225,8 @@ public sealed partial class MethodLowerer
             {
                 for (int i = 0; i < extraArgs.Length; i++)
                 {
-                    if (extraArgs[i].Type.IsReferenceType || extraArgs[i].Type.IsByRef)
+                    if ((extraArgs[i].Type.IsReferenceType || extraArgs[i].Type.IsByRef) &&
+                        (extraArgs[i].Hints & ValueHints.StackAllocated) == 0)
                     {
                         argVars ??= new uint[extraArgs.Length];
                         uint v = _fn.DeclareVar(NcirType.Ptr);
@@ -3015,9 +3242,9 @@ public sealed partial class MethodLowerer
                 _fn.DefVar(ptrVar.Value, structValPtr.Value);
             }
 
-            uint runsPtr = _fn.Load(NcirType.Ptr, _fn.GlobalAddr("collector_allocation_runs"), 0);
-            uint cur = _fn.Load(NcirType.Ptr, runsPtr, byteOffset);
-            uint end = _fn.Load(NcirType.Ptr, runsPtr, byteOffset + 8);
+            uint runsPtr = _fn.Load(NcirType.Ptr, _fn.GlobalAddr("collector_allocation_runs"), 0, NcirMemFlags.NoTrap);
+            uint cur = _fn.Load(NcirType.Ptr, runsPtr, byteOffset, NcirMemFlags.NoTrap);
+            uint end = _fn.Load(NcirType.Ptr, runsPtr, byteOffset + 8, NcirMemFlags.NoTrap);
             uint avail = _fn.BinOp("i_sub", end, cur);
 
             var bFast = _fn.CreateBlock();
@@ -3027,8 +3254,8 @@ public sealed partial class MethodLowerer
 
             // Fast path: bump run cursor and write type_id; zero call, zero root spills!
             _fn.SwitchToBlock(bFast);
-            _fn.Store(_fn.BinOp("i_add", cur, _fn.Icon(NcirType.Ptr, slot)), runsPtr, byteOffset);
-            _fn.Store32(_fn.Icon(NcirType.I32, tid), cur, 0);
+            _fn.Store(_fn.BinOp("i_add", cur, _fn.Icon(NcirType.Ptr, slot)), runsPtr, byteOffset, NcirMemFlags.NoTrap);
+            _fn.Store32(_fn.Icon(NcirType.I32, tid), cur, 0, NcirMemFlags.NoTrap);
             _fn.DefVar(objVar, cur);
             _fn.Jump(bDone);
 
@@ -3040,7 +3267,7 @@ public sealed partial class MethodLowerer
             int ptrSlot = argsBase + (extraArgs?.Length ?? 0);
             if (structValPtr.HasValue && _rootFrameVar.HasValue)
             {
-                _fn.Store(structValPtr.Value, _fn.UseVar(_rootFrameVar.Value), ptrSlot * 8);
+                _fn.Store(structValPtr.Value, _fn.UseVar(_rootFrameVar.Value), ptrSlot * 8, NcirMemFlags.NoTrap);
             }
 
             uint slowObj = _fn.Call("allocate_object_fallback", true,
@@ -3060,17 +3287,18 @@ public sealed partial class MethodLowerer
                 uint zero = _fn.Icon(NcirType.Ptr, 0);
                 if (ptrVar.HasValue)
                 {
-                    _fn.DefVar(ptrVar.Value, _fn.Load(NcirType.Ptr, rf, ptrSlot * 8));
-                    _fn.Store(zero, rf, ptrSlot * 8);
+                    _fn.DefVar(ptrVar.Value, _fn.Load(NcirType.Ptr, rf, ptrSlot * 8, NcirMemFlags.NoTrap));
+                    _fn.Store(zero, rf, ptrSlot * 8, NcirMemFlags.NoTrap);
                 }
                 if (argVars is not null && extraArgs is not null)
                 {
                     for (int i = 0; i < extraArgs.Length; i++)
                     {
-                        if (extraArgs[i].Type.IsReferenceType || extraArgs[i].Type.IsByRef)
+                        if ((extraArgs[i].Type.IsReferenceType || extraArgs[i].Type.IsByRef) &&
+                            (extraArgs[i].Hints & ValueHints.StackAllocated) == 0)
                         {
-                            _fn.DefVar(argVars[i], _fn.Load(NcirType.Ptr, rf, (argsBase + i) * 8));
-                            _fn.Store(zero, rf, (argsBase + i) * 8);
+                            _fn.DefVar(argVars[i], _fn.Load(NcirType.Ptr, rf, (argsBase + i) * 8, NcirMemFlags.NoTrap));
+                            _fn.Store(zero, rf, (argsBase + i) * 8, NcirMemFlags.NoTrap);
                         }
                     }
                 }
@@ -3079,18 +3307,19 @@ public sealed partial class MethodLowerer
                     for (int i = 0; i < _ssaRootVars.Count; i++)
                     {
                         var (ssaVar, rslot) = _ssaRootVars[i];
-                        _fn.DefVar(ssaVar, _fn.Load(NcirType.Ptr, rf, rslot * 8));
-                        _fn.Store(zero, rf, rslot * 8);
+                        _fn.DefVar(ssaVar, _fn.Load(NcirType.Ptr, rf, rslot * 8, NcirMemFlags.NoTrap));
+                        _fn.Store(zero, rf, rslot * 8, NcirMemFlags.NoTrap);
                     }
                 }
                 if (stackVars is not null)
                 {
                     for (int i = 0; i < stack.Count; i++)
                     {
-                        if (stack[i].Type.IsReferenceType || stack[i].Type.IsByRef)
+                        if ((stack[i].Type.IsReferenceType || stack[i].Type.IsByRef) &&
+                            (stack[i].Hints & ValueHints.StackAllocated) == 0)
                         {
-                            _fn.DefVar(stackVars[i], _fn.Load(NcirType.Ptr, rf, (_tempRootBase + i) * 8));
-                            _fn.Store(zero, rf, (_tempRootBase + i) * 8);
+                            _fn.DefVar(stackVars[i], _fn.Load(NcirType.Ptr, rf, (_tempRootBase + i) * 8, NcirMemFlags.NoTrap));
+                            _fn.Store(zero, rf, (_tempRootBase + i) * 8, NcirMemFlags.NoTrap);
                         }
                     }
                 }
@@ -3103,7 +3332,8 @@ public sealed partial class MethodLowerer
             {
                 for (int i = 0; i < stack.Count; i++)
                 {
-                    if (stack[i].Type.IsReferenceType || stack[i].Type.IsByRef)
+                    if ((stack[i].Type.IsReferenceType || stack[i].Type.IsByRef) &&
+                        (stack[i].Hints & ValueHints.StackAllocated) == 0)
                         stack[i] = new StackItem(_fn.UseVar(stackVars[i]), stack[i].Type);
                 }
             }
@@ -3111,11 +3341,13 @@ public sealed partial class MethodLowerer
             {
                 for (int i = 0; i < extraArgs.Length; i++)
                 {
-                    if (extraArgs[i].Type.IsReferenceType || extraArgs[i].Type.IsByRef)
+                    if ((extraArgs[i].Type.IsReferenceType || extraArgs[i].Type.IsByRef) &&
+                        (extraArgs[i].Hints & ValueHints.StackAllocated) == 0)
                         extraArgs[i] = new StackItem(_fn.UseVar(argVars[i]), extraArgs[i].Type);
                 }
             }
             if (ptrVar.HasValue) updatedStructValPtr = _fn.UseVar(ptrVar.Value);
+            InvalidateFreshYoung(stack);
             return _fn.UseVar(objVar);
         }
 

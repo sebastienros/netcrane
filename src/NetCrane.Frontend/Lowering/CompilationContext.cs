@@ -30,8 +30,12 @@ public sealed class CompilationContext
     public bool HasInlineAllocationRuns => Gc is GcKind.NetWasm or GcKind.NetWasmGen or GcKind.Compact;
     /// <summary>Memoized safepoint-free IL inliner depth: -1 = not inlinable, 0..3 = required nesting depth.</summary>
     public Dictionary<MethodDesc, int> InlineDepthCache { get; } = new();
+    /// <summary>Memoized non-escaping parameter analysis cache for EscapeAnalyzer.</summary>
+    public Dictionary<(MethodDesc Method, int ArgIndex), bool> NonEscapingParamCache { get; } = new();
     /// <summary>Closed-world methods proven never to trigger GC on any returning path.</summary>
     public HashSet<MethodDesc> NoGcMethods { get; }
+    /// <summary>Count of stack-allocated objects lowered by EscapeAnalyzer across this compilation.</summary>
+    public int StackAllocatedObjectCount { get; set; }
 
     private readonly Dictionary<string, string> _stringSymbols = new(StringComparer.Ordinal);
     private readonly Dictionary<FieldDesc, string> _staticFieldSymbols = new();
@@ -43,13 +47,18 @@ public sealed class CompilationContext
     private readonly Dictionary<MethodDesc, string> _delegateTrampolineSymbols = new();
     private readonly Dictionary<string, string> _coldThrowHelpers = new(StringComparer.Ordinal);
     private readonly HashSet<string> _emittedStaticFieldData = new(StringComparer.Ordinal);
+    private readonly Dictionary<MethodDesc, int> _stackTraceMethodIds = new();
+    private readonly List<(int Id, string DisplayName)> _stackTraceEntries = new();
 
     public int VTableSlotCount => _vtableSlotMethods.Count;
+    public int StackTraceMethodCount => _stackTraceEntries.Count;
 
     public const string TypeTableSymbol = "nc_runtime_type_table";
     public const string StaticTypeObjectsSymbol = "nc_static_type_objects";
     public const string DelegateTableSymbol = "nc_delegate_trampolines";
     public const string VTableByTypeSymbol = "nc_vtable_by_type";
+    public const string StackTraceCharsSymbol = "nc_stack_trace_chars";
+    public const string StackTraceTableSymbol = "nc_stack_trace_table";
     public const string PreallocatedOomSymbol = "nc_preallocated_oom";
 
     public static string SetjmpSymbolName =>
@@ -77,6 +86,17 @@ public sealed class CompilationContext
         NoGcMethods = SafepointAnalyzer.ComputeNoGcMethods(this);
     }
 
+    public int GetOrAssignStackTraceMethodId(MethodDesc method)
+    {
+        if (!World.NeedsStackTraces) return 0;
+        if (_stackTraceMethodIds.TryGetValue(method, out int id)) return id;
+        id = _stackTraceEntries.Count + 1;
+        _stackTraceMethodIds[method] = id;
+        string display = $"{method.DeclaringType.FullName}.{method.Name}()";
+        _stackTraceEntries.Add((id, display));
+        return id;
+    }
+
     /// <summary>
     /// Inline 6-instruction generational card-table write barrier (matches reference_cards.h on 64-bit).
     /// </summary>
@@ -87,11 +107,11 @@ public sealed class CompilationContext
         // *(uint8_t*)(leaf + ((addr >> 8) & 16383)) = 1
         uint dirIdx = fn.BinOp("band", fn.BinOp("u_shr", addr, fn.Icon(NcirType.Ptr, 22)), fn.Icon(NcirType.Ptr, 16383));
         uint dirOff = fn.BinOp("ishl", dirIdx, fn.Icon(NcirType.Ptr, 3));
-        uint dirEntry = fn.Load(NcirType.Ptr, fn.BinOp("i_add", fn.GlobalAddr("netwasm_gc_card_directory"), dirOff), 0);
+        uint dirEntry = fn.Load(NcirType.Ptr, fn.BinOp("i_add", fn.GlobalAddr("netwasm_gc_card_directory"), dirOff), 0, NcirMemFlags.NoTrap);
         uint leaf = fn.BinOp("i_add", fn.GlobalAddr("netwasm_gc_card_sink"), dirEntry);
         uint cardIdx = fn.BinOp("band", fn.BinOp("u_shr", addr, fn.Icon(NcirType.Ptr, 8)), fn.Icon(NcirType.Ptr, 16383));
         uint cardPtr = fn.BinOp("i_add", leaf, cardIdx);
-        fn.Store8(fn.Icon(NcirType.I32, 1), cardPtr, 0);
+        fn.Store8(fn.Icon(NcirType.I32, 1), cardPtr, 0, NcirMemFlags.NoTrap);
     }
 
     public int GetTypeId(TypeDesc t)
@@ -168,12 +188,19 @@ public sealed class CompilationContext
         Module.DeclareExtern("initialize", new[] { NcirType.Ptr, NcirType.I32, NcirType.I32 }, Array.Empty<NcirType>());
         Module.DeclareExtern("initialize_finalization", Array.Empty<NcirType>(), Array.Empty<NcirType>());
         Module.DeclareExtern("register_types", new[] { NcirType.Ptr }, Array.Empty<NcirType>());
+        Module.DeclareExtern("register_string_type", new[] { NcirType.I32 }, Array.Empty<NcirType>());
         Module.DeclareExtern("register_static_root", new[] { NcirType.Ptr }, Array.Empty<NcirType>());
         Module.DeclareExtern("register_type_objects", new[] { NcirType.Ptr, NcirType.I32, NcirType.I32 }, Array.Empty<NcirType>());
         Module.DeclareExtern("get_type_object", new[] { NcirType.I32, NcirType.I32 }, new[] { NcirType.Ptr });
         Module.DeclareExtern("type_base_id", new[] { NcirType.I32 }, new[] { NcirType.I32 });
         Module.DeclareExtern("type_is_assignable", new[] { NcirType.I32, NcirType.I32 }, new[] { NcirType.I32 });
         Module.DeclareExtern("is_assignable", new[] { NcirType.Ptr, NcirType.I32 }, new[] { NcirType.I32 });
+
+        // Pay-for-play stack trace hooks (emitted only when World.NeedsStackTraces is true)
+        Module.DeclareExtern("stack_trace_initialize", new[] { NcirType.I32, NcirType.I32 }, Array.Empty<NcirType>());
+        Module.DeclareExtern("stack_trace_register_symbol", new[] { NcirType.I32, NcirType.Ptr, NcirType.I32 }, Array.Empty<NcirType>());
+        Module.DeclareExtern("stack_trace_frame_enter", new[] { NcirType.I32 }, Array.Empty<NcirType>());
+        Module.DeclareExtern("stack_trace_frame_leave", new[] { NcirType.I32 }, Array.Empty<NcirType>());
 
         // GC root & value frames
         Module.DeclareExtern("root_frame_enter", new[] { NcirType.I32 }, new[] { NcirType.Ptr });
@@ -998,6 +1025,88 @@ public sealed class CompilationContext
         Module.Functions.Add(fn);
     }
 
+    private void EmitStackTraceRegistration(NcirFunction fn)
+    {
+        // Locate System.Exception._stackTrace field offset
+        var exLayout = Layout.GetLayout(Universe.ExceptionType);
+        int stackTraceFieldOffset = 0;
+        foreach (var fl in exLayout.InstanceFields)
+        {
+            if (fl.Field.Name == "_stackTrace")
+            {
+                stackTraceFieldOffset = fl.Offset;
+                break;
+            }
+        }
+        if (stackTraceFieldOffset == 0) return;
+
+        int strTid = GetTypeId(Universe.StringType);
+        fn.Call("stack_trace_initialize", false,
+            fn.Icon(NcirType.I32, stackTraceFieldOffset),
+            fn.Icon(NcirType.I32, strTid));
+
+        // Pack all UTF-16LE method names into one rodata blob + one compact descriptor table:
+        // entry[i] = { u32 method_id, u32 byte_offset, u32 char_len } (12 bytes)
+        int totalChars = 0;
+        foreach (var (_, name) in _stackTraceEntries) totalChars += name.Length;
+        var charBytes = new byte[Math.Max(2, totalChars * 2)];
+        var descBytes = new byte[_stackTraceEntries.Count * 12];
+        int charPos = 0;
+        for (int i = 0; i < _stackTraceEntries.Count; i++)
+        {
+            var (id, name) = _stackTraceEntries[i];
+            int byteOff = charPos * 2;
+            for (int c = 0; c < name.Length; c++)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(charBytes.AsSpan((charPos + c) * 2, 2), name[c]);
+            }
+            BinaryPrimitives.WriteUInt32LittleEndian(descBytes.AsSpan(i * 12 + 0, 4), (uint)id);
+            BinaryPrimitives.WriteUInt32LittleEndian(descBytes.AsSpan(i * 12 + 4, 4), (uint)byteOff);
+            BinaryPrimitives.WriteUInt32LittleEndian(descBytes.AsSpan(i * 12 + 8, 4), (uint)name.Length);
+            charPos += name.Length;
+        }
+
+        Module.AddData(new NcirDataObject
+        {
+            Name = StackTraceCharsSymbol,
+            Writable = false,
+            Align = 2,
+            Bytes = charBytes
+        });
+        Module.AddData(new NcirDataObject
+        {
+            Name = StackTraceTableSymbol,
+            Writable = false,
+            Align = 4,
+            Bytes = descBytes
+        });
+
+        // Emit compact startup loop registering all method symbols
+        uint idxVar = fn.DeclareVar(NcirType.I32);
+        fn.DefVar(idxVar, fn.Icon(NcirType.I32, 0));
+        var bLoop = fn.CreateBlock();
+        var bBody = fn.CreateBlock();
+        var bDone = fn.CreateBlock();
+        fn.Jump(bLoop);
+
+        fn.SwitchToBlock(bLoop);
+        uint cur = fn.UseVar(idxVar);
+        fn.BrIf(fn.ICmp("ult", cur, fn.Icon(NcirType.I32, _stackTraceEntries.Count)), bBody, bDone);
+
+        fn.SwitchToBlock(bBody);
+        uint entryOff = fn.BinOp("i_mul", fn.Conv("u_extend", NcirType.Ptr, cur), fn.Icon(NcirType.Ptr, 12));
+        uint entryPtr = fn.BinOp("i_add", fn.GlobalAddr(StackTraceTableSymbol), entryOff);
+        uint mid = fn.Load(NcirType.I32, entryPtr, 0, NcirMemFlags.RodataTable);
+        uint boff = fn.Conv("u_extend", NcirType.Ptr, fn.Load(NcirType.I32, entryPtr, 4, NcirMemFlags.RodataTable));
+        uint clen = fn.Load(NcirType.I32, entryPtr, 8, NcirMemFlags.RodataTable);
+        uint charsPtr = fn.BinOp("i_add", fn.GlobalAddr(StackTraceCharsSymbol), boff);
+        fn.Call("stack_trace_register_symbol", false, mid, charsPtr, clen);
+        fn.DefVar(idxVar, fn.BinOp("i_add", cur, fn.Icon(NcirType.I32, 1)));
+        fn.Jump(bLoop);
+
+        fn.SwitchToBlock(bDone);
+    }
+
     private void EmitManagedMain()
     {
         // Count static GC root words across all reachable static fields
@@ -1031,8 +1140,9 @@ public sealed class CompilationContext
             fn.Icon(NcirType.I32, TypeTable.Capacity),
             fn.Icon(NcirType.I32, Math.Max(1, staticRootList.Count)));
 
-        // 2. register_types(nc_runtime_type_table)
+        // 2. register_types(nc_runtime_type_table) + register_string_type
         fn.Call("register_types", false, fn.GlobalAddr(TypeTableSymbol));
+        fn.Call("register_string_type", false, fn.Icon(NcirType.I32, GetTypeId(Universe.StringType)));
 
         // 3. register_type_objects(nc_static_type_objects, count, 16) — pay-for-play when RuntimeType is used
         if (_emittedStaticTypeObjectCount > 0)
@@ -1041,6 +1151,12 @@ public sealed class CompilationContext
                 fn.GlobalAddr(StaticTypeObjectsSymbol),
                 fn.Icon(NcirType.I32, _emittedStaticTypeObjectCount),
                 fn.Icon(NcirType.I32, TargetLayoutEngine.RuntimeTypeObjectSize));
+        }
+
+        // 3b. Pay-for-play managed stack trace initialization & symbol table registration
+        if (World.NeedsStackTraces && _stackTraceEntries.Count > 0)
+        {
+            EmitStackTraceRegistration(fn);
         }
 
         // 4. initialize_finalization()

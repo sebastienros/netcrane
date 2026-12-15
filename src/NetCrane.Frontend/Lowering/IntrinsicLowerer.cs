@@ -251,10 +251,43 @@ public static class IntrinsicLowerer
                 case "FastAllocateString":
                 {
                     uint len = fn.UseVar(pVars[0]);
+                    int strTid = ctx.GetTypeId(ctx.Universe.StringType);
+                    if (ctx.HasInlineAllocationRuns)
+                    {
+                        // Inline bump-run fast path for small strings (len <= 112 -> bytes <= 238, slot <= 256):
+                        // runs are pre-zeroed by the collector so trailing NUL is already 0!
+                        int overhead = ctx.Gc == GcKind.Compact ? 8 : 1;
+                        var bCheckRun = fn.CreateBlock();
+                        var bFast = fn.CreateBlock();
+                        var bSlow = fn.CreateBlock();
+                        fn.BrIf(fn.ICmp("ule", len, fn.Icon(NcirType.I32, 112)), bCheckRun, bSlow);
+
+                        fn.SwitchToBlock(bCheckRun);
+                        uint len64 = fn.Conv("u_extend", NcirType.Ptr, len);
+                        uint bytes = fn.BinOp("i_add", fn.BinOp("ishl", len64, fn.Icon(NcirType.Ptr, 1)),
+                            fn.Icon(NcirType.Ptr, TargetLayoutEngine.StringDataOffset + 2));
+                        uint slot = fn.BinOp("band", fn.BinOp("i_add", bytes, fn.Icon(NcirType.Ptr, overhead + 15)), fn.Icon(NcirType.Ptr, ~15L));
+                        // containsRefs == false -> runIndex = (slot / 16 - 1) * 2; byteOffset = runIndex * 16 = (slot - 16) * 2
+                        uint byteOffset = fn.BinOp("ishl", fn.BinOp("i_sub", slot, fn.Icon(NcirType.Ptr, 16)), fn.Icon(NcirType.Ptr, 1));
+                        uint runsPtr = fn.Load(NcirType.Ptr, fn.GlobalAddr("collector_allocation_runs"), 0, NcirMemFlags.NoTrap);
+                        uint runEntry = fn.BinOp("i_add", runsPtr, byteOffset);
+                        uint cur = fn.Load(NcirType.Ptr, runEntry, 0, NcirMemFlags.NoTrap);
+                        uint end = fn.Load(NcirType.Ptr, runEntry, 8, NcirMemFlags.NoTrap);
+                        uint avail = fn.BinOp("i_sub", end, cur);
+                        fn.BrIf(fn.ICmp("uge", avail, slot), bFast, bSlow);
+
+                        fn.SwitchToBlock(bFast);
+                        fn.Store(fn.BinOp("i_add", cur, slot), runEntry, 0, NcirMemFlags.NoTrap);
+                        fn.Store32(fn.Icon(NcirType.I32, strTid), cur, 0, NcirMemFlags.NoTrap);
+                        fn.Store32(len, cur, TargetLayoutEngine.StringLengthOffset, NcirMemFlags.NoTrap);
+                        fn.Return(cur);
+
+                        fn.SwitchToBlock(bSlow);
+                    }
                     uint str = fn.Call("allocate_string", true,
                         fn.Icon(NcirType.I32, 0),
                         len,
-                        fn.Icon(NcirType.I32, ctx.GetTypeId(ctx.Universe.StringType)))!.Value;
+                        fn.Icon(NcirType.I32, strTid))!.Value;
                     var bOk = fn.CreateBlock();
                     var bOom = fn.CreateBlock();
                     fn.BrIf(fn.ICmp("ne", str, fn.Icon(NcirType.Ptr, 0)), bOk, bOom);

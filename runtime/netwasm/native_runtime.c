@@ -1522,6 +1522,9 @@ void register_types(netwasm_address_t table)
                 type_table_bitmap(table, type_table_read(table, layout + size_bits, bitmap_index_bits), bits, scratch),
                 bits, (netwasm_address_t)(uintptr_t)assignable_ids, count,
                 (flags >> 29) & 1, (flags >> 2) & 1);
+            if ((flags >> 8) & 1) {
+                type_data_kinds[id] = NETWASM_OBJECT_DATA_ARRAY;
+            }
             if ((flags >> 30) & 1) {
                 u32 value_size = type_table_read(table, layout + size_bits + bitmap_index_bits, size_bits);
                 u32 value_bits = (value_size + sizeof(netwasm_reference_t) - 1) / sizeof(netwasm_reference_t);
@@ -1533,6 +1536,14 @@ void register_types(netwasm_address_t table)
                     value_bits);
             }
         }
+    }
+}
+
+NETWASM_EXPORT("register_string_type")
+void register_string_type(u32 type_id)
+{
+    if (type_id < type_capacity) {
+        type_data_kinds[type_id] = NETWASM_OBJECT_DATA_STRING;
     }
 }
 
