@@ -1,0 +1,105 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'doc/**'
+      - 'README.md'
+  pull_request:
+    branches: [ main ]
+    paths-ignore:
+      - 'doc/**'
+      - 'README.md'
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend/netcrane-codegen
+
+      - name: Setup MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Ensure clang toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\LLVM\bin"
+          )
+          foreach ($dir in $candidates) {
+            if (Test-Path (Join-Path $dir "clang.exe")) {
+              Add-Content -Path $env:GITHUB_PATH -Value $dir
+              $env:PATH = "$dir;$env:PATH"
+              break
+            }
+          }
+          clang --version
+          clang -dumpmachine
+
+      - name: Ensure clang toolchain (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Build native C runtime and 4 precise GCs
+        shell: bash
+        run: bash ./runtime/build-runtime.sh
+
+      - name: Build NetWasm.CoreLib
+        shell: bash
+        run: dotnet build corelib/NetWasm.CoreLib/NetWasm.CoreLib.csproj -c Release
+
+      - name: Test and build Rust Cranelift backend
+        shell: bash
+        run: |
+          cargo test --manifest-path backend/netcrane-codegen/Cargo.toml
+          cargo build --release --manifest-path backend/netcrane-codegen/Cargo.toml
+
+      - name: Build NetCrane solution
+        shell: bash
+        run: dotnet build NetCrane.sln -c Release
+
+      - name: Run unit and end-to-end tests
+        shell: bash
+        run: dotnet test NetCrane.sln -c Release --no-build --verbosity normal

@@ -1,0 +1,17 @@
+bin/
+obj/
+target/
+dist/
+artifacts/
+runtime/prebuilt/
+*.o
+*.obj
+*.exe
+*.clif
+*.ncir
+*.ncir.json
+samples/*/*_netwasm
+samples/*/*_compact
+samples/*/*_netwasmgen
+samples/*/*_bump
+samples/HelloWorld/hello_native

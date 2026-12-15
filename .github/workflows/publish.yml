@@ -1,0 +1,324 @@
+name: Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate release tag
+    if: github.repository == 'sebastienros/netcrane'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      asm_version: ${{ steps.tag.outputs.asm_version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag format and main ancestry
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$tag'. Expected vMAJOR.MINOR or vMAJOR.MINOR.PATCH (optional -prerelease)."
+            exit 1
+          fi
+
+          release_commit="$(git rev-list -n 1 "$tag")"
+          git fetch origin main --depth=0 || true
+          if ! git merge-base --is-ancestor "$release_commit" origin/main; then
+            echo "::error::Tag '$tag' ($release_commit) is not an ancestor of origin/main."
+            exit 1
+          fi
+
+          version="${tag#v}"
+          base_ver="${version%%-*}"
+          prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          # Normalize 2-part version (e.g. 0.1) to 3-part assembly version (0.1.0) for MSBuild
+          if [[ "$base_ver" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            asm_version="${base_ver}.0"
+          else
+            asm_version="$base_ver"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "asm_version=$asm_version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "Validated release tag $tag -> version=$version (asm_version=$asm_version, prerelease=$prerelease)"
+
+  build:
+    name: Build (${{ matrix.rid }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            archive_ext: tar.gz
+            exe_ext: ''
+            msvc_arch: ''
+            llvm_subdir: ''
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+            archive_ext: tar.gz
+            exe_ext: ''
+            msvc_arch: ''
+            llvm_subdir: ''
+          - os: windows-latest
+            rid: win-x64
+            archive_ext: zip
+            exe_ext: '.exe'
+            msvc_arch: amd64
+            llvm_subdir: x64
+          - os: windows-11-arm
+            rid: win-arm64
+            archive_ext: zip
+            exe_ext: '.exe'
+            msvc_arch: arm64
+            llvm_subdir: ARM64
+          - os: macos-15-intel
+            rid: osx-x64
+            archive_ext: tar.gz
+            exe_ext: ''
+            msvc_arch: ''
+            llvm_subdir: ''
+          - os: macos-latest
+            rid: osx-arm64
+            archive_ext: tar.gz
+            exe_ext: ''
+            msvc_arch: ''
+            llvm_subdir: ''
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend/netcrane-codegen
+
+      - name: Setup MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Ensure clang toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sub = "${{ matrix.llvm_subdir }}"
+          $candidates = @(
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\$sub\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\$sub\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\$sub\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\$sub\bin",
+            "C:\Program Files\LLVM\bin"
+          )
+          $found = $false
+          foreach ($dir in $candidates) {
+            if (Test-Path (Join-Path $dir "clang.exe")) {
+              Add-Content -Path $env:GITHUB_PATH -Value $dir
+              $env:PATH = "$dir;$env:PATH"
+              $found = $true
+              Write-Host "Using clang from $dir"
+              break
+            }
+          }
+          if (-not $found -and -not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            Write-Host "Installing LLVM via winget..."
+            winget install --id LLVM.LLVM --exact --silent --accept-package-agreements --accept-source-agreements
+            $llvmBin = "C:\Program Files\LLVM\bin"
+            Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+            $env:PATH = "$llvmBin;$env:PATH"
+          }
+          clang --version
+          clang -dumpmachine
+
+      - name: Ensure clang toolchain (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Build native C runtime and 4 precise GCs
+        shell: bash
+        run: bash ./runtime/build-runtime.sh
+
+      - name: Build NetWasm.CoreLib
+        shell: bash
+        run: dotnet build corelib/NetWasm.CoreLib/NetWasm.CoreLib.csproj -c Release
+
+      - name: Test and build Rust Cranelift backend
+        shell: bash
+        run: |
+          cargo test --manifest-path backend/netcrane-codegen/Cargo.toml
+          cargo build --release --manifest-path backend/netcrane-codegen/Cargo.toml
+
+      - name: Publish self-contained NetCrane CLI
+        shell: bash
+        run: |
+          dotnet publish src/NetCrane.Cli/NetCrane.Cli.csproj \
+            -c Release \
+            -r "${{ matrix.rid }}" \
+            --self-contained true \
+            -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:DebugType=none \
+            -p:DebugSymbols=false \
+            -p:Version="${{ needs.validate.outputs.asm_version }}" \
+            -p:InformationalVersion="${{ needs.validate.outputs.version }}" \
+            -p:IncludeSourceRevisionInInformationalVersion=false \
+            -o staging/cli
+
+      - name: Assemble portable release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.validate.outputs.version }}"
+          rid="${{ matrix.rid }}"
+          exe="${{ matrix.exe_ext }}"
+          bundle="dist/netcrane-${ver}-${rid}"
+
+          rm -rf "$bundle"
+          mkdir -p "$bundle/corelib" "$bundle/runtime/prebuilt"
+
+          cp "staging/cli/netcrane${exe}" "$bundle/"
+          cp "backend/netcrane-codegen/target/release/netcrane-codegen${exe}" "$bundle/"
+          cp "corelib/NetWasm.CoreLib/bin/Release/net10.0/NetWasm.CoreLib.dll" "$bundle/corelib/"
+
+          for gc in compact netwasm netwasmgen bump; do
+            mkdir -p "$bundle/runtime/prebuilt/$gc"
+            cp "runtime/prebuilt/$gc/libnetwasm-runtime.a" "$bundle/runtime/prebuilt/$gc/"
+            cp "runtime/prebuilt/$gc/libgc.a" "$bundle/runtime/prebuilt/$gc/"
+            cp "runtime/prebuilt/$gc/libnetcrane-native.a" "$bundle/runtime/prebuilt/$gc/"
+          done
+
+          cp LICENSE THIRD-PARTY-NOTICES.TXT README.md "$bundle/"
+
+      - name: Smoke test packaged release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.validate.outputs.version }}"
+          rid="${{ matrix.rid }}"
+          exe="${{ matrix.exe_ext }}"
+          repo_dir="$(pwd -W 2>/dev/null || pwd)"
+          bundle="${repo_dir}/dist/netcrane-${ver}-${rid}"
+          sample="${repo_dir}/samples/HelloWorld/Program.cs"
+
+          # Run from temp dir to verify zero dependency on repository layout
+          smoke_dir="${RUNNER_TEMP}/netcrane-smoke"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir"
+          cd "$smoke_dir"
+
+          "$bundle/netcrane${exe}" --version
+          "$bundle/netcrane${exe}" "$sample" --gc netwasmgen -o "./hello${exe}" -v
+          output="$("./hello${exe}" arg1 arg2)"
+          echo "$output"
+          echo "$output" | grep -q "Hello from NetCrane (IL -> Cranelift -> Native)!"
+          echo "$output" | grep -q "Sum 1..100 = 5050"
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.validate.outputs.version }}"
+          rid="${{ matrix.rid }}"
+          mkdir -p artifacts
+          tar -czf "artifacts/netcrane-${ver}-${rid}.tar.gz" -C dist "netcrane-${ver}-${rid}"
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.validate.outputs.version }}"
+          $rid = "${{ matrix.rid }}"
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          Compress-Archive -Path "dist/netcrane-$ver-$rid" -DestinationPath "artifacts/netcrane-$ver-$rid.zip" -Force
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.rid }}
+          path: artifacts/netcrane-${{ needs.validate.outputs.version }}-${{ matrix.rid }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ls -lh
+          sha256sum netcrane-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          ver="${{ needs.validate.outputs.version }}"
+          prerelease="${{ needs.validate.outputs.prerelease }}"
+
+          extra_flags=()
+          if [ "$prerelease" = "true" ]; then
+            extra_flags+=(--prerelease)
+          fi
+
+          gh release create "$tag" \
+            --title "$ver" \
+            --generate-notes \
+            "${extra_flags[@]}" \
+            release-assets/*

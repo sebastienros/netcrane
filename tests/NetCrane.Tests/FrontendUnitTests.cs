@@ -1,0 +1,387 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Numerics;
+using System.Text;
+using System.Text.Json;
+using NetCrane.Frontend.Analysis;
+using NetCrane.Frontend.IR;
+using NetCrane.Frontend.Layout;
+using NetCrane.Frontend.Lowering;
+using NetCrane.Frontend.TypeSystem;
+using Xunit;
+
+namespace NetCrane.Tests;
+
+internal static class AnalysisRegressionFixture
+{
+    internal sealed class TreeNode
+    {
+        public int Value;
+        public TreeNode? Left;
+        public TreeNode? Right;
+
+        public int CheckSum() => Left is null ? Value : Value + Left.CheckSum() - Right!.CheckSum();
+    }
+
+    internal static int DeadSimdFallback(int x) => x * 1337 + 42;
+
+    internal static TreeNode MakeTree(int depth)
+    {
+        if (depth <= 0) return new TreeNode { Value = 1 };
+        return new TreeNode { Value = depth, Left = MakeTree(depth - 1), Right = MakeTree(depth - 1) };
+    }
+
+    internal static int Entry(int depth)
+    {
+        if (Vector.IsHardwareAccelerated)
+        {
+            return DeadSimdFallback(depth);
+        }
+        var tree = MakeTree(depth);
+        return tree.CheckSum();
+    }
+}
+
+public class FrontendUnitTests
+{
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "runtime", "build-runtime.sh")))
+                return dir.FullName;
+            dir = dir.Parent;
+        }
+        throw new DirectoryNotFoundException("Could not locate NetCrane repository root");
+    }
+
+    private static string CoreLibPath()
+    {
+        string coreLib = Path.Combine(FindRepoRoot(), "corelib", "NetWasm.CoreLib", "bin", "Release", "net10.0", "NetWasm.CoreLib.dll");
+        Assert.True(File.Exists(coreLib), $"Missing built CoreLib at {coreLib}");
+        return coreLib;
+    }
+
+    private static string CodegenBinaryPath()
+    {
+        string exeName = OperatingSystem.IsWindows() ? "netcrane-codegen.exe" : "netcrane-codegen";
+        string path = Path.Combine(FindRepoRoot(), "backend", "netcrane-codegen", "target", "release", exeName);
+        Assert.True(File.Exists(path), $"Missing built Rust backend at {path}");
+        return path;
+    }
+
+    [Fact]
+    public void TargetLayout_CoreLibConstants_MatchNativeRuntime64Bit()
+    {
+        Assert.Equal(8, TargetLayoutEngine.PointerSize);
+        Assert.Equal(8, TargetLayoutEngine.ObjectHeaderSize);
+        Assert.Equal(8, TargetLayoutEngine.StringLengthOffset);
+        Assert.Equal(12, TargetLayoutEngine.StringDataOffset);
+        Assert.Equal(8, TargetLayoutEngine.ArrayLengthOffset);
+        Assert.Equal(16, TargetLayoutEngine.ArrayDataPointerOffset);
+        Assert.Equal(24, TargetLayoutEngine.ArrayElementTypeIdOffset);
+        Assert.Equal(32, TargetLayoutEngine.ArrayObjectSize);
+        Assert.Equal(32, TargetLayoutEngine.ArrayInlineDataOffset);
+        Assert.Equal(16, TargetLayoutEngine.RuntimeTypeObjectSize);
+    }
+
+    [Fact]
+    public void TargetLayout_SpanOfInt_IsMarkedAsContainingManagedReference()
+    {
+        string coreLib = CoreLibPath();
+
+        using var universe = new AssemblyUniverse();
+        universe.Load(coreLib, coreLib);
+        var layout = new TargetLayoutEngine(universe);
+
+        var spanDef = universe.ResolveCoreType("System.Span`1");
+        var spanInt = universe.MakeGenericType(spanDef, new[] { universe.Int32Type });
+        var spanLayout = layout.GetLayout(spanInt);
+
+        Assert.True(spanLayout.ValueContainsReferences, "Span<int> holds a managed ref T _reference field");
+        Assert.True(spanLayout.ValueRefBitmap.Length >= 1 && spanLayout.ValueRefBitmap[0], "Word 0 of Span<int> must be flagged as a GC reference");
+        Assert.Equal(16, spanLayout.StorageSize);
+
+        var dtLayout = layout.GetLayout(universe.ResolveCoreType("System.DateTime"));
+        Assert.False(dtLayout.ValueContainsReferences);
+        Assert.Equal(8, dtLayout.StorageSize);
+    }
+
+    [Fact]
+    public void RuntimeTypeTable_BitPackedHeader_Encodes21WordsMatchingNativeRuntime()
+    {
+        string coreLib = CoreLibPath();
+
+        using var universe = new AssemblyUniverse();
+        universe.Load(coreLib, coreLib);
+        var layout = new TargetLayoutEngine(universe);
+
+        var strArr = universe.MakeSzArray(universe.StringType);
+        var types = new TypeDesc[]
+        {
+            universe.ObjectType,
+            universe.StringType,
+            universe.Int32Type,
+            universe.ArrayType,
+            strArr,
+            universe.RuntimeTypeType
+        };
+
+        var table = RuntimeTypeTableBuilder.Build(universe, layout, types);
+        Assert.True(table.TableBytes.Length >= 21 * 4);
+        Assert.True(table.OrderedTypes.Count >= types.Length);
+
+        // Word 0 = format version (1), Word 1 = type_capacity (OrderedTypes.Count + 1, slot 0 reserved)
+        uint version = BinaryPrimitives.ReadUInt32LittleEndian(table.TableBytes.AsSpan(0, 4));
+        uint typeCapacity = BinaryPrimitives.ReadUInt32LittleEndian(table.TableBytes.AsSpan(4, 4));
+        Assert.Equal(1u, version);
+        Assert.Equal((uint)table.Capacity, typeCapacity);
+        Assert.True(table.TypeIds.TryGetValue(universe.StringType, out int strTid) && strTid > 0);
+        Assert.True(table.TypeIds.TryGetValue(strArr, out int arrTid) && arrTid > 0);
+    }
+
+    [Fact]
+    public void NcirModule_WriteJson_ProducesValidSchema()
+    {
+        var mod = new NcirModule { PointerSize = 8, OptLevel = "speed" };
+        mod.DeclareExtern("allocate_object", new[] { NcirType.Ptr, NcirType.I32, NcirType.I32 }, new[] { NcirType.Ptr });
+        mod.AddData(new NcirDataObject
+        {
+            Name = "str_0",
+            Writable = false,
+            Align = 8,
+            Bytes = Encoding.UTF8.GetBytes("hello\0\0\0")
+        });
+
+        var fn = new NcirFunction { Name = "test_add", Exported = true };
+        fn.Params.Add(NcirType.I32);
+        fn.Params.Add(NcirType.I32);
+        fn.Returns.Add(NcirType.I32);
+        uint va = fn.DeclareVar(NcirType.I32);
+        uint vb = fn.DeclareVar(NcirType.I32);
+        fn.SwitchToBlock(fn.CreateBlock());
+        uint sum = fn.BinOp("i_add", fn.UseVar(va), fn.UseVar(vb));
+        fn.Return(sum);
+        mod.Functions.Add(fn);
+
+        using var ms = new MemoryStream();
+        mod.WriteJson(ms);
+        ms.Position = 0;
+
+        using var doc = JsonDocument.Parse(ms);
+        var root = doc.RootElement;
+        Assert.Equal(8, root.GetProperty("pointer_size").GetInt32());
+        Assert.Equal("speed", root.GetProperty("opt_level").GetString());
+        Assert.Equal(1, root.GetProperty("extern_funcs").GetArrayLength());
+        Assert.Equal(1, root.GetProperty("data_objects").GetArrayLength());
+        Assert.Equal(1, root.GetProperty("functions").GetArrayLength());
+        Assert.Equal("test_add", root.GetProperty("functions")[0].GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public void NcirModule_WriteBinary_CompilesAcrossAllSixReleaseTargets()
+    {
+        var mod = new NcirModule { PointerSize = 8, OptLevel = "speed" };
+        mod.DeclareExtern("ext_helper", new[] { NcirType.Ptr, NcirType.I32 }, new[] { NcirType.I64 });
+        mod.AddData(new NcirDataObject
+        {
+            Name = "ext_global",
+            Writable = true,
+            Imported = true,
+            Align = 8
+        });
+        var table = new NcirDataObject
+        {
+            Name = "local_table",
+            Writable = false,
+            Align = 8,
+            Bytes = new byte[16]
+        };
+        table.Relocs.Add(new NcirDataReloc(0, "func", "test_entry"));
+        table.Relocs.Add(new NcirDataReloc(8, "data", "ext_global"));
+        mod.AddData(table);
+
+        var fn = new NcirFunction { Name = "test_entry", Exported = true };
+        fn.Params.Add(NcirType.I32);
+        fn.Returns.Add(NcirType.I64);
+        uint vp = fn.DeclareVar(NcirType.I32);
+        uint slot = fn.CreateStackSlot(64, 4);
+        var b0 = fn.CreateBlock();
+        fn.SwitchToBlock(b0);
+        uint p = fn.UseVar(vp);
+        uint sa = fn.StackAddr(slot);
+        fn.Store32(p, sa);
+        uint g = fn.GlobalAddr("ext_global");
+        uint gv = fn.Load(NcirType.Ptr, g);
+        uint r = fn.Call("ext_helper", true, gv, p)!.Value;
+        uint fa = fn.FuncAddr("test_entry");
+        uint sum = fn.BinOp("i_add", r, fa);
+        fn.Return(sum);
+        mod.Functions.Add(fn);
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"nc_bin_test_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string ncirPath = Path.Combine(tmpDir, "module.ncir");
+            using (var fs = File.Create(ncirPath))
+            {
+                mod.WriteBinary(fs);
+            }
+
+            byte[] header = new byte[5];
+            using (var fs = File.OpenRead(ncirPath))
+            {
+                Assert.Equal(5, fs.Read(header, 0, 5));
+            }
+            Assert.Equal(new byte[] { (byte)'N', (byte)'C', (byte)'I', (byte)'R', 1 }, header);
+
+            string codegen = CodegenBinaryPath();
+            var targets = new (string Triple, byte[] Magic)[]
+            {
+                ("x86_64-unknown-linux-gnu", new byte[] { 0x7f, (byte)'E', (byte)'L', (byte)'F' }),
+                ("aarch64-unknown-linux-gnu", new byte[] { 0x7f, (byte)'E', (byte)'L', (byte)'F' }),
+                ("x86_64-apple-darwin", new byte[] { 0xcf, 0xfa, 0xed, 0xfe }),
+                ("aarch64-apple-darwin", new byte[] { 0xcf, 0xfa, 0xed, 0xfe }),
+                ("x86_64-pc-windows-msvc", new byte[] { 0x64, 0x86 }),
+                ("aarch64-pc-windows-msvc", new byte[] { 0x64, 0xaa }),
+            };
+
+            foreach (var (triple, magic) in targets)
+            {
+                string objPath = Path.Combine(tmpDir, $"{triple}.o");
+                var psi = new ProcessStartInfo(codegen)
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                psi.ArgumentList.Add(ncirPath);
+                psi.ArgumentList.Add("-o");
+                psi.ArgumentList.Add(objPath);
+                psi.ArgumentList.Add("--target");
+                psi.ArgumentList.Add(triple);
+                using var proc = Process.Start(psi)!;
+                string stderr = proc.StandardError.ReadToEnd();
+                proc.WaitForExit();
+                Assert.True(proc.ExitCode == 0, $"netcrane-codegen failed for {triple}: {stderr}");
+
+                byte[] objBytes = File.ReadAllBytes(objPath);
+                Assert.True(objBytes.Length >= magic.Length);
+                for (int i = 0; i < magic.Length; i++)
+                {
+                    Assert.Equal(magic[i], objBytes[i]);
+                }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void CompileTimeConstants_EvaluatesArchitectureSimdGcAndRuntimeHelpers()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), CoreLibPath());
+        var layout = new TargetLayoutEngine(u);
+
+        MethodDesc FindStatic(string typeName, string methodName, TypeDesc[]? methodTypeArgs = null)
+        {
+            var t = u.ResolveCoreType(typeName);
+            if (methodTypeArgs is not null && methodTypeArgs.Length > 0)
+            {
+                var td = t.Assembly.Reader.GetTypeDefinition(t.Handle);
+                foreach (var mh in td.GetMethods())
+                {
+                    var md = t.Assembly.Reader.GetMethodDefinition(mh);
+                    if (t.Assembly.Reader.GetString(md.Name) == methodName &&
+                        md.GetGenericParameters().Count == methodTypeArgs.Length)
+                    {
+                        var candidate = u.GetMethod(t, mh, methodTypeArgs);
+                        if (!candidate.HasThis && candidate.ParamTypes.Length == 0)
+                            return candidate;
+                    }
+                }
+                throw new InvalidOperationException($"Generic method {typeName}.{methodName} not found");
+            }
+            return u.GetDeclaredMethods(t).First(x =>
+                !x.HasThis && x.Name == methodName && x.ParamTypes.Length == 0);
+        }
+
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, FindStatic("System.IntPtr", "get_Size"), out long ptrSize));
+        Assert.Equal(8, ptrSize);
+
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, FindStatic("System.Environment", "get_Is64BitProcess"), out long is64));
+        Assert.Equal(1, is64);
+
+        var hasGen = FindStatic("System.GC", "get_HasGenerations");
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasmGen, hasGen, out long genYes));
+        Assert.Equal(1, genYes);
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, hasGen, out long genNo));
+        Assert.Equal(0, genNo);
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.Compact, hasGen, out long genCompact));
+        Assert.Equal(0, genCompact);
+
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, FindStatic("System.Numerics.Vector", "get_IsHardwareAccelerated"), out long vecSimd));
+        Assert.Equal(0, vecSimd);
+
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, FindStatic("System.OperatingSystem", "IsLinux"), out long isLinux));
+        Assert.Equal(OperatingSystem.IsLinux() ? 1 : 0, isLinux);
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, FindStatic("System.OperatingSystem", "IsMacOS"), out long isMac));
+        Assert.Equal(OperatingSystem.IsMacOS() ? 1 : 0, isMac);
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, FindStatic("System.OperatingSystem", "IsWindows"), out long isWin));
+        Assert.Equal(OperatingSystem.IsWindows() ? 1 : 0, isWin);
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, FindStatic("System.OperatingSystem", "IsWasi"), out long isWasi));
+        Assert.Equal(0, isWasi);
+
+        var spanInt = u.MakeGenericType(u.ResolveCoreType("System.Span`1"), new[] { u.Int32Type });
+        var isRefInt = FindStatic("System.Runtime.CompilerServices.RuntimeHelpers", "IsReferenceOrContainsReferences", new[] { u.Int32Type });
+        var isRefStr = FindStatic("System.Runtime.CompilerServices.RuntimeHelpers", "IsReferenceOrContainsReferences", new[] { u.StringType });
+        var isRefSpan = FindStatic("System.Runtime.CompilerServices.RuntimeHelpers", "IsReferenceOrContainsReferences", new[] { spanInt });
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, isRefInt, out long rInt));
+        Assert.Equal(0, rInt);
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, isRefStr, out long rStr));
+        Assert.Equal(1, rStr);
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, isRefSpan, out long rSpan));
+        Assert.Equal(1, rSpan);
+
+        var sizeOfSpan = FindStatic("System.Runtime.CompilerServices.Unsafe", "SizeOf", new[] { spanInt });
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, sizeOfSpan, out long szSpan));
+        Assert.Equal(16, szSpan);
+    }
+
+    [Fact]
+    public void ReachabilityAndSafepointAnalysis_PrunesDeadSimdBranchAndProvesPureRecursiveMethodsGcFree()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(AnalysisRegressionFixture).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var fixtureHandle = u.EntryAssembly.TypesByFullName["NetCrane.Tests.AnalysisRegressionFixture"];
+        var fixtureType = u.GetDefinedType(u.EntryAssembly, fixtureHandle, Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(fixtureType).Single(m => m.Name == nameof(AnalysisRegressionFixture.Entry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasmGen).Analyze(entry);
+
+        // 1. CFG constant-folding must eliminate the Vector.IsHardwareAccelerated dead branch
+        Assert.DoesNotContain(world.ReachableMethods, m => m.Name == nameof(AnalysisRegressionFixture.DeadSimdFallback));
+
+        // 2. Closed-world trimming must keep reachable method count tight (~1,200 seeded runtime methods vs >15k untrimmed)
+        Assert.True(world.ReachableMethods.Count < 2000, $"Expected tightly trimmed closed world, got {world.ReachableMethods.Count} reachable methods");
+
+        // 3. Interprocedural safepoint analysis must keep pure recursive TreeNode.CheckSum GC-free
+        //    while marking allocating MakeTree and its caller Entry as MayGc.
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasmGen, "speed");
+
+        var checkSum = world.ReachableMethods.Single(m => m.Name == nameof(AnalysisRegressionFixture.TreeNode.CheckSum));
+        var makeTree = world.ReachableMethods.Single(m => m.Name == nameof(AnalysisRegressionFixture.MakeTree));
+
+        Assert.Contains(checkSum, ctx.NoGcMethods);
+        Assert.DoesNotContain(makeTree, ctx.NoGcMethods);
+        Assert.DoesNotContain(entry, ctx.NoGcMethods);
+    }
+}
