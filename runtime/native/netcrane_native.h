@@ -103,6 +103,9 @@ int32_t netcrane_monitor_wait(int64_t handle, int32_t timeout_ms);
 int32_t netcrane_monitor_pulse(int64_t handle);
 int32_t netcrane_monitor_pulse_all(int64_t handle);
 
+// Thread-safe static constructor (.cctor) guard
+void netcrane_cctor_run(volatile int32_t *state, void (*cctor_fn)(void));
+
 // Native runtime entry point implemented by the compiled application object
 extern int32_t netcrane_managed_main(void);
 

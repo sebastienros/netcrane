@@ -1193,6 +1193,74 @@ int32_t netcrane_monitor_pulse_all(int64_t handle)
 }
 
 // ============================================================================
+// Thread-Safe Static Constructor (.cctor) Guard (ECMA-335 re-entrant + STW-safe)
+// ============================================================================
+
+typedef struct NcActiveCctor {
+    volatile int32_t *state;
+    int32_t owner_tid;
+    struct NcActiveCctor *next;
+} NcActiveCctor;
+
+static nc_mutex_t g_cctor_mu;
+static nc_cond_t g_cctor_cv;
+static NcActiveCctor *g_active_cctors = NULL;
+
+void netcrane_cctor_run(volatile int32_t *state, void (*cctor_fn)(void))
+{
+    if (__atomic_load_n(state, __ATOMIC_ACQUIRE) == 2) return;
+    int32_t tid = netcrane_thread_current_id();
+
+    nc_mutex_lock(&g_cctor_mu);
+    for (;;) {
+        int32_t s = __atomic_load_n(state, __ATOMIC_ACQUIRE);
+        if (s == 2) {
+            nc_mutex_unlock(&g_cctor_mu);
+            return;
+        }
+        if (s == 0) {
+            __atomic_store_n(state, 1, __ATOMIC_RELEASE);
+            break;
+        }
+        // State == 1 (in progress): allow re-entrant access on the owning thread per ECMA-335
+        for (NcActiveCctor *cur = g_active_cctors; cur != NULL; cur = cur->next) {
+            if (cur->state == state && cur->owner_tid == tid) {
+                nc_mutex_unlock(&g_cctor_mu);
+                return;
+            }
+        }
+        // Another thread is initializing this type: enter GC-safe state while waiting
+        netcrane_gc_enter_safe();
+        nc_cond_wait(&g_cctor_cv, &g_cctor_mu);
+        nc_mutex_unlock(&g_cctor_mu);
+        netcrane_gc_leave_safe();
+        nc_mutex_lock(&g_cctor_mu);
+    }
+
+    NcActiveCctor node;
+    node.state = state;
+    node.owner_tid = tid;
+    node.next = g_active_cctors;
+    g_active_cctors = &node;
+    nc_mutex_unlock(&g_cctor_mu);
+
+    cctor_fn();
+
+    nc_mutex_lock(&g_cctor_mu);
+    NcActiveCctor **link = &g_active_cctors;
+    while (*link != NULL) {
+        if (*link == &node) {
+            *link = node.next;
+            break;
+        }
+        link = &(*link)->next;
+    }
+    __atomic_store_n(state, 2, __ATOMIC_RELEASE);
+    nc_cond_broadcast(&g_cctor_cv);
+    nc_mutex_unlock(&g_cctor_mu);
+}
+
+// ============================================================================
 // Native Entry Point
 // ============================================================================
 
@@ -1202,6 +1270,8 @@ __attribute__((weak))
 int main(int argc, char **argv)
 {
     g_tls_thread_id = 1;
+    nc_mutex_init(&g_cctor_mu);
+    nc_cond_init(&g_cctor_cv);
     g_argc = argc;
     g_argv = argv;
     int32_t rc = netcrane_managed_main();

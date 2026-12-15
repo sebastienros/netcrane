@@ -237,6 +237,7 @@ public sealed class CompilationContext
             Module.DeclareExternData("netcrane_gc_stop_requested", writable: true);
             Module.DeclareExtern("netcrane_gc_safepoint_slow", Array.Empty<NcirType>(), Array.Empty<NcirType>());
             Module.DeclareExtern("netcrane_thread_start", new[] { NcirType.Ptr, NcirType.I64 }, new[] { NcirType.I64 });
+            Module.DeclareExtern("netcrane_cctor_run", new[] { NcirType.Ptr, NcirType.Ptr }, Array.Empty<NcirType>());
         }
         if (EmitWriteBarriers)
         {
@@ -487,14 +488,26 @@ public sealed class CompilationContext
 
         fn.SwitchToBlock(bEntry);
         uint flagAddr = fn.GlobalAddr(flagSym);
-        uint flagVal = fn.Load(NcirType.I32, flagAddr);
-        fn.BrIf(flagVal, bDone, bRun);
+        if (World.IsMultithreaded)
+        {
+            uint flagVal = fn.AtomicLoad(NcirType.I32, flagAddr);
+            fn.BrIf(fn.ICmp("eq", flagVal, fn.Icon(NcirType.I32, 2)), bDone, bRun);
 
-        fn.SwitchToBlock(bRun);
-        uint one = fn.Icon(NcirType.I32, 1);
-        fn.Store(one, flagAddr);
-        fn.Call(cctor.SymbolName, hasReturn: false);
-        fn.Jump(bDone);
+            fn.SwitchToBlock(bRun);
+            fn.Call("netcrane_cctor_run", hasReturn: false, flagAddr, fn.FuncAddr(cctor.SymbolName));
+            fn.Jump(bDone);
+        }
+        else
+        {
+            uint flagVal = fn.Load(NcirType.I32, flagAddr);
+            fn.BrIf(flagVal, bDone, bRun);
+
+            fn.SwitchToBlock(bRun);
+            uint one = fn.Icon(NcirType.I32, 1);
+            fn.Store(one, flagAddr);
+            fn.Call(cctor.SymbolName, hasReturn: false);
+            fn.Jump(bDone);
+        }
 
         fn.SwitchToBlock(bDone);
         fn.Return();
