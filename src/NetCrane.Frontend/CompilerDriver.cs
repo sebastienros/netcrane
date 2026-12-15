@@ -21,6 +21,7 @@ public sealed class CompileOptions
     public string? EmitClifPath { get; init; }
     public string? EmitNcirPath { get; init; }
     public bool Verbose { get; init; }
+    public bool KeepSymbols { get; init; }
     public List<string> ExtraAssemblies { get; } = new();
 }
 
@@ -37,6 +38,30 @@ public sealed record CompileReport(
 
 public static class CompilerDriver
 {
+    private static readonly Lazy<bool> HasLld = new(DetectLld);
+
+    private static bool DetectLld()
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        try
+        {
+            var psi = new ProcessStartInfo("ld.lld", "--version")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            using var p = Process.Start(psi);
+            if (p is null) return false;
+            p.WaitForExit(2000);
+            return p.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static CompileReport Compile(CompileOptions options)
     {
         var swTotal = Stopwatch.StartNew();
@@ -131,19 +156,28 @@ public static class CompilerDriver
             {
                 linkArgs = new List<string>
                 {
-                    "-Wl,-dead_strip",
+                    "-Wl,-dead_strip"
+                };
+                if (!options.KeepSymbols)
+                {
+                    linkArgs.Add("-Wl,-S");
+                }
+                linkArgs.AddRange(new[]
+                {
                     objPath,
                     libRt,
                     libGc,
                     libNative,
                     "-lm",
                     "-o", outFull
-                };
+                });
             }
             else if (OperatingSystem.IsWindows())
             {
                 linkArgs = new List<string>
                 {
+                    "-Wl,/OPT:REF",
+                    "-Wl,/OPT:ICF",
                     objPath,
                     libRt,
                     libGc,
@@ -157,6 +191,25 @@ public static class CompilerDriver
                 linkArgs = new List<string>
                 {
                     "-Wl,--gc-sections",
+                    "-Wl,-z,relro,-z,now",
+                    "-Wl,-z,noexecstack"
+                };
+                if (!options.KeepSymbols)
+                {
+                    linkArgs.Add("-Wl,-s");
+                }
+                if (HasLld.Value)
+                {
+                    linkArgs.Add("-fuse-ld=lld");
+                    linkArgs.Add("-Wl,--icf=safe");
+                    linkArgs.Add("-Wl,-z,pack-relative-relocs");
+                }
+                if (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64)
+                {
+                    linkArgs.Add("-Wl,-z,common-page-size=4096");
+                }
+                linkArgs.AddRange(new[]
+                {
                     objPath,
                     "-Wl,--start-group",
                     libRt,
@@ -165,7 +218,7 @@ public static class CompilerDriver
                     "-Wl,--end-group",
                     "-lm",
                     "-o", outFull
-                };
+                });
             }
             RunTool("clang", linkArgs, "clang link");
             swLink.Stop();

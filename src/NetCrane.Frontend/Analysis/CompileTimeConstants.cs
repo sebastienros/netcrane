@@ -135,6 +135,36 @@ public static class CompileTimeConstants
             value = hasRefs ? 1 : 0;
             return true;
         }
+        if (decl == "System.SR" && name is "UsingResourceKeys" or "GetUsingResourceKeysSwitchValue")
+        {
+            value = 0;
+            return true;
+        }
+        if (decl == "System.Runtime.InteropServices.ProgramSidecars" && name == "get_TypeNamesSupported")
+        {
+            value = 0;
+            return true;
+        }
+        if (decl == "System.Runtime.InteropServices.NetWasmHost" && name == "get_IsJavaScriptHost")
+        {
+            value = 0;
+            return true;
+        }
+        if (decl == "System.Diagnostics.Tracing.EventSource" && name == "get_IsSupported")
+        {
+            value = 0;
+            return true;
+        }
+        if (decl == "System.Diagnostics.Debugger" && name == "get_IsSupported")
+        {
+            value = 0;
+            return true;
+        }
+        if (decl == "System.Diagnostics.Metrics.Meter" && name == "get_IsSupported")
+        {
+            value = 0;
+            return true;
+        }
         if (decl == "System.Runtime.CompilerServices.Unsafe" &&
             name == "SizeOf" && target.MethodTypeArgs.Length == 1)
         {
@@ -142,6 +172,76 @@ public static class CompileTimeConstants
             return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Evaluates parameterless System.SR.* resource getters (which branch on UsingResourceKeys() == false
+    /// and return a constant literal) directly into the constant string literal, avoiding emitting
+    /// hundreds of tiny SR getter functions and breaking the SR..cctor -> AppContext -> Dictionary cascade.
+    /// </summary>
+    public static bool TryEvalConstantStringCall(
+        AssemblyUniverse u,
+        TargetLayoutEngine layout,
+        GcKind gc,
+        MethodDesc target,
+        out string value)
+    {
+        value = string.Empty;
+        if (target.HasThis || target.ParamTypes.Length != 0 || target.MethodTypeArgs.Length != 0)
+            return false;
+        if (target.ReturnType != u.StringType || target.Handle.IsNil || target.IsAbstract || target.IsInternalCall)
+            return false;
+        string decl = target.DeclaringType is DefinedTypeDesc dt ? dt.BaseFullName : target.DeclaringType.FullName;
+        if (decl != "System.SR" && !decl.EndsWith(".SR", StringComparison.Ordinal))
+            return false;
+
+        var r = target.Assembly.Reader;
+        var md = r.GetMethodDefinition(target.Handle);
+        if (md.RelativeVirtualAddress == 0) return false;
+
+        var body = target.Assembly.PeReader.GetMethodBody(md.RelativeVirtualAddress);
+        if (body.ExceptionRegions.Length > 0) return false;
+
+        var emptyCtx = GenericContext.Empty(u);
+        var insts = u.GetDecodedIl(target.Assembly, target.Handle, md.RelativeVirtualAddress);
+        var trim = AnalyzeMethodCfg(u, layout, gc, target, insts, body.ExceptionRegions, emptyCtx);
+
+        string? found = null;
+        for (int i = 0; i < insts.Count; i++)
+        {
+            var ins = insts[i];
+            if (!trim.ReachableOffsets.Contains(ins.Offset)) continue;
+            switch (ins.OpCode)
+            {
+                case IlOpCode.Nop:
+                case IlOpCode.Br:
+                case IlOpCode.Br_S:
+                case IlOpCode.Brtrue:
+                case IlOpCode.Brtrue_S:
+                case IlOpCode.Brfalse:
+                case IlOpCode.Brfalse_S:
+                case IlOpCode.Ret:
+                    break;
+                case IlOpCode.Call:
+                {
+                    var callee = u.ResolveMethodEntity(target.Assembly, MetadataTokens.EntityHandle(ins.Token), emptyCtx);
+                    if (!TryEvalZeroArgConstantCall(u, layout, gc, callee, out _))
+                        return false;
+                    break;
+                }
+                case IlOpCode.Ldstr:
+                {
+                    if (found is not null) return false;
+                    found = r.GetUserString(MetadataTokens.UserStringHandle(ins.Token));
+                    break;
+                }
+                default:
+                    return false;
+            }
+        }
+        if (found is null) return false;
+        value = found;
+        return true;
     }
 
     public static bool TryEvalConstantStaticField(FieldDesc fld, out ConstVal val)

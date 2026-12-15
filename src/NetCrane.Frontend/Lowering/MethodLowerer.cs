@@ -2583,6 +2583,12 @@ public sealed partial class MethodLowerer
                     stack.Add(new(_fn.Icon(NcirType.I32, constVal), target.ReturnType));
                     break;
                 }
+                if (constrainedType is null && CompileTimeConstants.TryEvalConstantStringCall(_u, _ctx.Layout, _ctx.Gc, target, out string constStr))
+                {
+                    string strSym = _ctx.InternStringLiteral(constStr);
+                    stack.Add(new(_fn.GlobalAddr(strSym), _u.StringType));
+                    break;
+                }
 
                 // Elided EqualityComparer<prim>.Default.Equals / GetHashCode!
                 if (_elidedEqCmpCallOffsets.Contains(ins.Offset))

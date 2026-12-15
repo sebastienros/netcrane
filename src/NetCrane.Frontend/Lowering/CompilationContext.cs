@@ -461,7 +461,17 @@ public sealed class CompilationContext
         _coldThrowHelpers[coreExceptionFullName] = sym;
 
         var exType = Universe.TryResolveCoreType(coreExceptionFullName) ?? Universe.ExceptionType;
-        int exTypeId = GetTypeId(exType);
+        int exTypeId = TryGetTypeId(exType);
+        if (exTypeId == 0)
+        {
+            exType = Universe.ExceptionType;
+            exTypeId = TryGetTypeId(exType);
+            if (exTypeId == 0)
+            {
+                exType = Universe.ObjectType;
+                exTypeId = GetTypeId(exType);
+            }
+        }
         var exLayout = Layout.GetLayout(exType);
         var ctor = Universe.GetDeclaredMethods(exType)
             .FirstOrDefault(m => m.IsConstructor && m.ParamTypes.Length == 0 && World.ReachableMethods.Contains(m));
@@ -472,6 +482,7 @@ public sealed class CompilationContext
 
         if (coreExceptionFullName == "System.OutOfMemoryException")
         {
+            EnsurePreallocatedOom();
             uint oom = fn.GlobalAddr(PreallocatedOomSymbol);
             fn.Call("netcrane_throw", false, oom);
             fn.Trap(9);
@@ -499,6 +510,33 @@ public sealed class CompilationContext
         return sym;
     }
 
+    private bool _emittedPreallocatedOom;
+
+    private void EnsurePreallocatedOom()
+    {
+        if (_emittedPreallocatedOom) return;
+        _emittedPreallocatedOom = true;
+        var oomType = Universe.TryResolveCoreType("System.OutOfMemoryException") ?? Universe.ExceptionType;
+        int oomTid = TryGetTypeId(oomType);
+        if (oomTid == 0)
+        {
+            oomType = TryGetTypeId(Universe.ExceptionType) != 0 ? Universe.ExceptionType : Universe.ObjectType;
+            oomTid = GetTypeId(oomType);
+        }
+        var oomLayout = Layout.GetLayout(oomType);
+        var oomBytes = new byte[oomLayout.ObjectSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(oomBytes.AsSpan(0, 4), (uint)oomTid);
+        Module.AddData(new NcirDataObject
+        {
+            Name = PreallocatedOomSymbol,
+            Writable = true,
+            Align = 8,
+            Bytes = oomBytes
+        });
+    }
+
+    private int _emittedStaticTypeObjectCount;
+
     public void EmitGlobalTablesAndStartup()
     {
         // 1. Packed RuntimeTypeTable
@@ -510,50 +548,54 @@ public sealed class CompilationContext
             Bytes = TypeTable.TableBytes
         });
 
-        // 2. Contiguous static RuntimeType objects (stride 16) for all 1..N types
-        int typeCount = TypeTable.OrderedTypes.Count;
-        int runtimeTypeFacadeId = GetTypeId(Universe.RuntimeTypeType);
-        var typeObjBytes = new byte[Math.Max(16, typeCount * TargetLayoutEngine.RuntimeTypeObjectSize)];
-        for (int i = 0; i < typeCount; i++)
+        // 2. Pay-for-play static RuntimeType objects: only emit for observed TypeTokenTypes when
+        //    RuntimeType reflection/typeof/GetType is reachable (other types lazily allocate in get_type_object).
+        if (World.NeedsRuntimeTypeObjects && World.TypeTokenTypes.Count > 0)
         {
-            int off = i * TargetLayoutEngine.RuntimeTypeObjectSize;
-            BinaryPrimitives.WriteUInt32LittleEndian(typeObjBytes.AsSpan(off, 4), (uint)runtimeTypeFacadeId);
-            BinaryPrimitives.WriteUInt32LittleEndian(typeObjBytes.AsSpan(off + TargetLayoutEngine.ObjectHeaderSize, 4), (uint)(i + 1));
+            int runtimeTypeFacadeId = GetTypeId(Universe.RuntimeTypeType);
+            var tokenIds = new List<int>(World.TypeTokenTypes.Count);
+            foreach (var tt in World.TypeTokenTypes)
+            {
+                int tid = TryGetTypeId(tt);
+                if (tid > 0) tokenIds.Add(tid);
+            }
+            tokenIds.Sort();
+            _emittedStaticTypeObjectCount = tokenIds.Count;
+            if (tokenIds.Count > 0)
+            {
+                var typeObjBytes = new byte[tokenIds.Count * TargetLayoutEngine.RuntimeTypeObjectSize];
+                for (int i = 0; i < tokenIds.Count; i++)
+                {
+                    int off = i * TargetLayoutEngine.RuntimeTypeObjectSize;
+                    BinaryPrimitives.WriteUInt32LittleEndian(typeObjBytes.AsSpan(off, 4), (uint)runtimeTypeFacadeId);
+                    BinaryPrimitives.WriteUInt32LittleEndian(typeObjBytes.AsSpan(off + TargetLayoutEngine.ObjectHeaderSize, 4), (uint)tokenIds[i]);
+                }
+                Module.AddData(new NcirDataObject
+                {
+                    Name = StaticTypeObjectsSymbol,
+                    Writable = false,
+                    Align = 8,
+                    Bytes = typeObjBytes
+                });
+            }
         }
-        Module.AddData(new NcirDataObject
-        {
-            Name = StaticTypeObjectsSymbol,
-            Writable = false,
-            Align = 8,
-            Bytes = typeObjBytes
-        });
 
-        // 3. Preallocated OutOfMemoryException object
-        var oomType = Universe.TryResolveCoreType("System.OutOfMemoryException") ?? Universe.ExceptionType;
-        var oomLayout = Layout.GetLayout(oomType);
-        var oomBytes = new byte[oomLayout.ObjectSize];
-        BinaryPrimitives.WriteUInt32LittleEndian(oomBytes.AsSpan(0, 4), (uint)GetTypeId(oomType));
-        Module.AddData(new NcirDataObject
-        {
-            Name = PreallocatedOomSymbol,
-            Writable = true,
-            Align = 8,
-            Bytes = oomBytes
-        });
-
-        // 4. Ensure all reachable static fields have data objects
+        // 3. Ensure all reachable static fields have data objects
         foreach (var sf in World.ReachableStaticFields) EnsureStaticField(sf);
 
-        // 5. Emit delegate trampoline table
-        EmitDelegateTrampolines();
+        // 4. Emit delegate trampoline table (only if delegates are used)
+        if (World.DelegateMethodIds.Count > 0)
+        {
+            EmitDelegateTrampolines();
+        }
 
-        // 6. Emit finalizer dispatch function if any finalizers are reachable
+        // 5. Emit finalizer dispatch function if any finalizers are reachable
         if (World.Finalizers.Count > 0)
         {
             EmitFinalizerDispatcher();
         }
 
-        // 7. Emit netcrane_managed_main (exported C entry point called from netcrane_native.c's main())
+        // 6. Emit netcrane_managed_main (exported C entry point called from netcrane_native.c's main())
         EmitManagedMain();
     }
 
@@ -792,11 +834,14 @@ public sealed class CompilationContext
         // 2. register_types(nc_runtime_type_table)
         fn.Call("register_types", false, fn.GlobalAddr(TypeTableSymbol));
 
-        // 3. register_type_objects(nc_static_type_objects, count, 16)
-        fn.Call("register_type_objects", false,
-            fn.GlobalAddr(StaticTypeObjectsSymbol),
-            fn.Icon(NcirType.I32, TypeTable.OrderedTypes.Count),
-            fn.Icon(NcirType.I32, TargetLayoutEngine.RuntimeTypeObjectSize));
+        // 3. register_type_objects(nc_static_type_objects, count, 16) — pay-for-play when RuntimeType is used
+        if (_emittedStaticTypeObjectCount > 0)
+        {
+            fn.Call("register_type_objects", false,
+                fn.GlobalAddr(StaticTypeObjectsSymbol),
+                fn.Icon(NcirType.I32, _emittedStaticTypeObjectCount),
+                fn.Icon(NcirType.I32, TargetLayoutEngine.RuntimeTypeObjectSize));
+        }
 
         // 4. initialize_finalization()
         if (World.Finalizers.Count > 0)
@@ -822,7 +867,11 @@ public sealed class CompilationContext
         // 7. Call managed Main (void Main(), int Main(), void Main(string[]), int Main(string[]))
         var ep = World.EntryPoint;
         uint[] epArgs;
-        if (ep.ParamTypes.Length == 1)
+        if (ep.ParamTypes.Length == 1 && !World.EntryPointUsesArgs)
+        {
+            epArgs = new[] { fn.Icon(NcirType.Ptr, 0) };
+        }
+        else if (ep.ParamTypes.Length == 1)
         {
             // Obtain command line args via Environment.GetCommandLineArgs() or allocate empty string[]
             var envType = Universe.TryResolveCoreType("System.Environment");

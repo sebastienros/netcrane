@@ -702,7 +702,9 @@ public sealed partial class MethodLowerer
     private bool IsCallSafepoint(IlInstruction ins, TypeDesc? constrainedType)
     {
         var target = _u.ResolveMethodEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-        if (constrainedType is null && CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _ctx.Layout, _ctx.Gc, target, out _))
+        if (constrainedType is null &&
+            (CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _ctx.Layout, _ctx.Gc, target, out _) ||
+             CompileTimeConstants.TryEvalConstantStringCall(_u, _ctx.Layout, _ctx.Gc, target, out _)))
             return false;
 
         bool isVirtual = ins.OpCode == IlOpCode.Callvirt && target.IsVirtual;
@@ -927,7 +929,9 @@ public sealed partial class MethodLowerer
                                 constrainedType = null;
                                 break;
                             }
-                            if (constrainedType is null && CompileTimeConstants.TryEvalZeroArgConstantCall(u, ctx.Layout, ctx.Gc, target, out _))
+                            if (constrainedType is null &&
+                                (CompileTimeConstants.TryEvalZeroArgConstantCall(u, ctx.Layout, ctx.Gc, target, out _) ||
+                                 CompileTimeConstants.TryEvalConstantStringCall(u, ctx.Layout, ctx.Gc, target, out _)))
                             {
                                 break;
                             }

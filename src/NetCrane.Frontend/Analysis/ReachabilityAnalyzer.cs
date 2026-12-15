@@ -33,6 +33,10 @@ public sealed class ClosedWorld
     public required Dictionary<MethodDesc, int> DelegateMethodIds { get; init; }
     /// <summary>Shared CFG constant-folding & dead-branch trim results per reachable method.</summary>
     public Dictionary<MethodDesc, MethodTrimInfo> MethodTrimInfos { get; init; } = new();
+    /// <summary>True only when RuntimeType objects / typeof / Object.GetType are reachable.</summary>
+    public bool NeedsRuntimeTypeObjects { get; init; }
+    /// <summary>True when entry point accepts string[] args and actually reads parameter 0.</summary>
+    public bool EntryPointUsesArgs { get; init; }
 }
 
 public sealed class ReachabilityAnalyzer
@@ -48,9 +52,12 @@ public sealed class ReachabilityAnalyzer
     private readonly HashSet<MethodDesc> _delegateTargets = new();
     private readonly HashSet<string> _stringLiterals = new(StringComparer.Ordinal);
     private readonly HashSet<TypeDesc> _typeTokenTypes = new();
+    private readonly HashSet<string> _seededCoreExceptions = new(StringComparer.Ordinal);
     private readonly Dictionary<DefinedTypeDesc, MethodDesc> _cctors = new();
     private readonly Dictionary<DefinedTypeDesc, MethodDesc> _finalizers = new();
     private readonly Dictionary<MethodDesc, MethodTrimInfo> _trimInfos = new();
+    private bool _needsRuntimeTypeObjects;
+    private bool _entryPointUsesArgs;
 
     private readonly Queue<MethodDesc> _methodWorklist = new();
     private readonly Queue<TypeDesc> _allocatedWorklist = new();
@@ -68,15 +75,17 @@ public sealed class ReachabilityAnalyzer
 
     public ClosedWorld Analyze(MethodDesc entryPoint)
     {
-        // Seed core runtime types and well-known exception types
+        // Seed minimal core runtime types; exceptions and RuntimeType are seeded on demand.
         SeedCoreRuntimeTypes();
 
         MarkMethodReachable(entryPoint);
         if (entryPoint.DeclaringType is DefinedTypeDesc epDecl) MarkTypeReachable(epDecl);
 
-        // If entry point takes string[], mark string[] as allocated
-        if (entryPoint.ParamTypes.Length == 1 && entryPoint.ParamTypes[0] is SzArrayTypeDesc sza)
+        // If entry point takes string[] AND actually reads args, seed Environment.GetCommandLineArgs
+        if (entryPoint.ParamTypes.Length == 1 && entryPoint.ParamTypes[0] is SzArrayTypeDesc sza &&
+            EntryPointReadsArg0(entryPoint))
         {
+            _entryPointUsesArgs = true;
             MarkTypeAllocated(sza);
             MarkTypeAllocated(_u.StringType);
             // Also make Environment.GetCommandLineArgs reachable if needed
@@ -164,54 +173,70 @@ public sealed class ReachabilityAnalyzer
             StaticConstructors = _cctors,
             Finalizers = _finalizers,
             DelegateMethodIds = delIds,
-            MethodTrimInfos = _trimInfos
+            MethodTrimInfos = _trimInfos,
+            NeedsRuntimeTypeObjects = _needsRuntimeTypeObjects,
+            EntryPointUsesArgs = _entryPointUsesArgs
         };
+    }
+
+    private bool EntryPointReadsArg0(MethodDesc entryPoint)
+    {
+        if (entryPoint.Handle.IsNil) return true;
+        var md = entryPoint.Assembly.Reader.GetMethodDefinition(entryPoint.Handle);
+        if (md.RelativeVirtualAddress == 0) return true;
+        var insts = _u.GetDecodedIl(entryPoint.Assembly, entryPoint.Handle, md.RelativeVirtualAddress);
+        for (int i = 0; i < insts.Count; i++)
+        {
+            var ins = insts[i];
+            if (ins.OpCode == IlOpCode.Ldarg_0) return true;
+            if (ins.OpCode is IlOpCode.Ldarg_S or IlOpCode.Ldarg or IlOpCode.Ldarga_S or IlOpCode.Ldarga && ins.Int32Operand == 0)
+                return true;
+        }
+        return false;
     }
 
     private void SeedCoreRuntimeTypes()
     {
         MarkTypeAllocated(_u.ObjectType);
         MarkTypeAllocated(_u.StringType);
-        MarkTypeAllocated(_u.RuntimeTypeType);
-        MarkTypeReachable(_u.TypeType);
         MarkTypeReachable(_u.ArrayType);
         MarkTypeReachable(_u.ValueTypeType);
         MarkTypeReachable(_u.EnumType);
         MarkTypeReachable(_u.DelegateType);
         MarkTypeReachable(_u.MulticastDelegateType);
+    }
 
-        // Pre-mark core runtime exception types & parameterless ctors so cold throw helpers can instantiate them!
-        string[] coreExceptions =
+    private void MarkCoreExceptionReachable(string exName, bool includeCtor = true)
+    {
+        string key = includeCtor ? exName : exName + "#noctor";
+        if (!_seededCoreExceptions.Add(key)) return;
+        var exType = _u.TryResolveCoreType(exName);
+        if (exType is null) return;
+        MarkTypeAllocated(exType);
+        if (includeCtor)
         {
-            "System.NullReferenceException",
-            "System.IndexOutOfRangeException",
-            "System.InvalidCastException",
-            "System.DivideByZeroException",
-            "System.OverflowException",
-            "System.OutOfMemoryException",
-            "System.ArrayTypeMismatchException",
-            "System.NotSupportedException",
-            "System.PlatformNotSupportedException",
-            "System.ArgumentException",
-            "System.ArgumentNullException",
-            "System.ArgumentOutOfRangeException"
-        };
-        foreach (var exName in coreExceptions)
-        {
-            var exType = _u.TryResolveCoreType(exName);
-            if (exType is not null)
-            {
-                MarkTypeAllocated(exType);
-                var ctor = _u.GetDeclaredMethods(exType).FirstOrDefault(m => m.IsConstructor && m.ParamTypes.Length == 0);
-                if (ctor is not null) MarkMethodReachable(ctor);
-            }
+            var ctor = _u.GetDeclaredMethods(exType).FirstOrDefault(m => m.IsConstructor && m.ParamTypes.Length == 0);
+            if (ctor is not null) MarkMethodReachable(ctor);
         }
+    }
+
+    private void MarkRuntimeTypeObjectsNeeded()
+    {
+        if (_needsRuntimeTypeObjects) return;
+        _needsRuntimeTypeObjects = true;
+        MarkTypeAllocated(_u.RuntimeTypeType);
+        MarkTypeReachable(_u.TypeType);
     }
 
     public void MarkTypeReachable(TypeDesc t)
     {
         if (t.ContainsGenericParameters) return;
         if (!_reachableTypes.Add(t)) return;
+
+        if (t == _u.RuntimeTypeType)
+        {
+            MarkRuntimeTypeObjectsNeeded();
+        }
 
         if (t is DefinedTypeDesc dt)
         {
@@ -253,6 +278,9 @@ public sealed class ReachabilityAnalyzer
 
     private void MarkStaticConstructorIfPresent(DefinedTypeDesc dt)
     {
+        // System.SR..cctor only initializes s_usingResourceKeys via AppContext.TryGetSwitch;
+        // System.SR.UsingResourceKeys() is compile-time folded to 0, so the .cctor is dead.
+        if (dt.BaseFullName == "System.SR") return;
         if (_cctors.ContainsKey(dt)) return;
         var cctor = _u.FindStaticConstructor(dt);
         if (cctor is not null)
@@ -346,12 +374,19 @@ public sealed class ReachabilityAnalyzer
 
     private void ScanMethod(MethodDesc method)
     {
-        if (method.IsSyntheticArrayMethod || method.Handle.IsNil || method.IsAbstract) return;
+        if (method.IsSyntheticArrayMethod)
+        {
+            MarkCoreExceptionReachable("System.PlatformNotSupportedException");
+            return;
+        }
+        if (method.Handle.IsNil || method.IsAbstract) return;
 
         // If this is a delegate Invoke / .ctor method, nothing in IL body to scan (runtime-implemented)
         if (method.DeclaringType.IsDelegate && method.IsRuntimeImpl)
         {
             if (method.IsConstructor) MarkTypeAllocated(method.DeclaringType);
+            else if (method.Name is "BeginInvoke" or "EndInvoke")
+                MarkCoreExceptionReachable("System.PlatformNotSupportedException");
             return;
         }
 
@@ -365,7 +400,11 @@ public sealed class ReachabilityAnalyzer
 
         var r = method.Assembly.Reader;
         var md = r.GetMethodDefinition(method.Handle);
-        if (md.RelativeVirtualAddress == 0) return;
+        if (md.RelativeVirtualAddress == 0)
+        {
+            MarkCoreExceptionReachable("System.PlatformNotSupportedException");
+            return;
+        }
 
         var body = method.Assembly.PeReader.GetMethodBody(md.RelativeVirtualAddress);
         var typeArgs = method.DeclaringType is DefinedTypeDesc dt ? dt.TypeArgs : Array.Empty<TypeDesc>();
@@ -417,9 +456,15 @@ public sealed class ReachabilityAnalyzer
                 {
                     var h = MetadataTokens.EntityHandle(ins.Token);
                     var target = _u.ResolveMethodEntity(method.Assembly, h, ctx);
-                    if (constrainedType is null && CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _layout, _gc, target, out _))
+                    if (constrainedType is null)
                     {
-                        break;
+                        if (CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _layout, _gc, target, out _))
+                            break;
+                        if (CompileTimeConstants.TryEvalConstantStringCall(_u, _layout, _gc, target, out string constStr))
+                        {
+                            _stringLiterals.Add(constStr);
+                            break;
+                        }
                     }
                     if (constrainedType is not null && !target.HasThis && constrainedType is DefinedTypeDesc scdt)
                     {
@@ -438,9 +483,15 @@ public sealed class ReachabilityAnalyzer
                 {
                     var h = MetadataTokens.EntityHandle(ins.Token);
                     var target = _u.ResolveMethodEntity(method.Assembly, h, ctx);
-                    if (constrainedType is null && CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _layout, _gc, target, out _))
+                    if (constrainedType is null)
                     {
-                        break;
+                        if (CompileTimeConstants.TryEvalZeroArgConstantCall(_u, _layout, _gc, target, out _))
+                            break;
+                        if (CompileTimeConstants.TryEvalConstantStringCall(_u, _layout, _gc, target, out string constStr))
+                        {
+                            _stringLiterals.Add(constStr);
+                            break;
+                        }
                     }
                     if (constrainedType is not null)
                     {
@@ -461,11 +512,13 @@ public sealed class ReachabilityAnalyzer
                             {
                                 // Boxes the value type and dispatches virtually
                                 MarkTypeAllocated(cdt);
+                                MarkCoreExceptionReachable("System.OutOfMemoryException", includeCtor: false);
                                 MarkVirtualCall(target);
                             }
                         }
                         else
                         {
+                            if (target.HasThis) MarkCoreExceptionReachable("System.NullReferenceException");
                             if (target.IsVirtual) MarkVirtualCall(target);
                             else MarkMethodReachable(target);
                         }
@@ -473,6 +526,7 @@ public sealed class ReachabilityAnalyzer
                     }
                     else
                     {
+                        if (target.HasThis) MarkCoreExceptionReachable("System.NullReferenceException");
                         if (target.IsVirtual) MarkVirtualCall(target);
                         else MarkMethodReachable(target);
                     }
@@ -485,6 +539,7 @@ public sealed class ReachabilityAnalyzer
                     if (ctor.DeclaringType == _u.StringType)
                     {
                         MarkTypeAllocated(_u.StringType);
+                        MarkCoreExceptionReachable("System.OutOfMemoryException", includeCtor: false);
                         var helper = FindStringCtorHelper(_u, ctor);
                         if (helper is not null) MarkMethodReachable(helper);
                         break;
@@ -492,6 +547,7 @@ public sealed class ReachabilityAnalyzer
                     if (!ctor.DeclaringType.IsValueType)
                     {
                         MarkTypeAllocated(ctor.DeclaringType);
+                        MarkCoreExceptionReachable("System.OutOfMemoryException", includeCtor: false);
                     }
                     else
                     {
@@ -506,6 +562,8 @@ public sealed class ReachabilityAnalyzer
                     var elemTy = _u.ResolveTypeEntity(method.Assembly, h, ctx);
                     var arrTy = _u.MakeSzArray(elemTy);
                     MarkTypeAllocated(arrTy);
+                    MarkCoreExceptionReachable("System.OverflowException");
+                    MarkCoreExceptionReachable("System.OutOfMemoryException", includeCtor: false);
                     break;
                 }
                 case IlOpCode.Box:
@@ -520,19 +578,116 @@ public sealed class ReachabilityAnalyzer
                     {
                         MarkTypeAllocated(boxTy);
                     }
+                    MarkCoreExceptionReachable("System.OutOfMemoryException", includeCtor: false);
                     break;
                 }
                 case IlOpCode.Unbox:
                 case IlOpCode.Unbox_Any:
+                {
+                    var h = MetadataTokens.EntityHandle(ins.Token);
+                    var ty = _u.ResolveTypeEntity(method.Assembly, h, ctx);
+                    MarkTypeReachable(ty);
+                    MarkCoreExceptionReachable("System.NullReferenceException");
+                    MarkCoreExceptionReachable("System.InvalidCastException");
+                    break;
+                }
                 case IlOpCode.Castclass:
+                {
+                    var h = MetadataTokens.EntityHandle(ins.Token);
+                    var ty = _u.ResolveTypeEntity(method.Assembly, h, ctx);
+                    MarkTypeReachable(ty);
+                    MarkCoreExceptionReachable("System.InvalidCastException");
+                    break;
+                }
+                case IlOpCode.Ldelema:
+                case IlOpCode.Ldelem:
+                case IlOpCode.Stelem:
+                {
+                    var h = MetadataTokens.EntityHandle(ins.Token);
+                    var ty = _u.ResolveTypeEntity(method.Assembly, h, ctx);
+                    MarkTypeReachable(ty);
+                    MarkCoreExceptionReachable("System.NullReferenceException");
+                    MarkCoreExceptionReachable("System.IndexOutOfRangeException");
+                    break;
+                }
+                case IlOpCode.Ldelem_I1:
+                case IlOpCode.Ldelem_U1:
+                case IlOpCode.Ldelem_I2:
+                case IlOpCode.Ldelem_U2:
+                case IlOpCode.Ldelem_I4:
+                case IlOpCode.Ldelem_U4:
+                case IlOpCode.Ldelem_I8:
+                case IlOpCode.Ldelem_I:
+                case IlOpCode.Ldelem_R4:
+                case IlOpCode.Ldelem_R8:
+                case IlOpCode.Ldelem_Ref:
+                case IlOpCode.Stelem_I1:
+                case IlOpCode.Stelem_I2:
+                case IlOpCode.Stelem_I4:
+                case IlOpCode.Stelem_I8:
+                case IlOpCode.Stelem_I:
+                case IlOpCode.Stelem_R4:
+                case IlOpCode.Stelem_R8:
+                case IlOpCode.Stelem_Ref:
+                {
+                    MarkCoreExceptionReachable("System.NullReferenceException");
+                    MarkCoreExceptionReachable("System.IndexOutOfRangeException");
+                    break;
+                }
+                case IlOpCode.Ldlen:
+                case IlOpCode.Throw:
+                {
+                    MarkCoreExceptionReachable("System.NullReferenceException");
+                    break;
+                }
+                case IlOpCode.Div:
+                case IlOpCode.Rem:
+                {
+                    MarkCoreExceptionReachable("System.DivideByZeroException");
+                    MarkCoreExceptionReachable("System.OverflowException");
+                    break;
+                }
+                case IlOpCode.Div_Un:
+                case IlOpCode.Rem_Un:
+                {
+                    MarkCoreExceptionReachable("System.DivideByZeroException");
+                    break;
+                }
+                case IlOpCode.Add_Ovf:
+                case IlOpCode.Add_Ovf_Un:
+                case IlOpCode.Sub_Ovf:
+                case IlOpCode.Sub_Ovf_Un:
+                case IlOpCode.Mul_Ovf:
+                case IlOpCode.Mul_Ovf_Un:
+                case IlOpCode.Conv_Ovf_I1:
+                case IlOpCode.Conv_Ovf_U1:
+                case IlOpCode.Conv_Ovf_I2:
+                case IlOpCode.Conv_Ovf_U2:
+                case IlOpCode.Conv_Ovf_I4:
+                case IlOpCode.Conv_Ovf_U4:
+                case IlOpCode.Conv_Ovf_I8:
+                case IlOpCode.Conv_Ovf_U8:
+                case IlOpCode.Conv_Ovf_I:
+                case IlOpCode.Conv_Ovf_U:
+                case IlOpCode.Conv_Ovf_I1_Un:
+                case IlOpCode.Conv_Ovf_U1_Un:
+                case IlOpCode.Conv_Ovf_I2_Un:
+                case IlOpCode.Conv_Ovf_U2_Un:
+                case IlOpCode.Conv_Ovf_I4_Un:
+                case IlOpCode.Conv_Ovf_U4_Un:
+                case IlOpCode.Conv_Ovf_I8_Un:
+                case IlOpCode.Conv_Ovf_U8_Un:
+                case IlOpCode.Conv_Ovf_I_Un:
+                case IlOpCode.Conv_Ovf_U_Un:
+                {
+                    MarkCoreExceptionReachable("System.OverflowException");
+                    break;
+                }
                 case IlOpCode.Isinst:
                 case IlOpCode.Ldobj:
                 case IlOpCode.Stobj:
                 case IlOpCode.Cpobj:
                 case IlOpCode.Initobj:
-                case IlOpCode.Ldelema:
-                case IlOpCode.Ldelem:
-                case IlOpCode.Stelem:
                 case IlOpCode.Sizeof:
                 {
                     var h = MetadataTokens.EntityHandle(ins.Token);
@@ -548,6 +703,10 @@ public sealed class ReachabilityAnalyzer
                     var fld = _u.ResolveFieldEntity(method.Assembly, h, ctx);
                     MarkTypeReachable(fld.DeclaringType);
                     MarkTypeReachable(fld.FieldType);
+                    if (!fld.DeclaringType.IsValueType && ins.OpCode != IlOpCode.Ldflda)
+                    {
+                        MarkCoreExceptionReachable("System.NullReferenceException");
+                    }
                     break;
                 }
                 case IlOpCode.Ldsfld:
@@ -641,8 +800,39 @@ public sealed class ReachabilityAnalyzer
         if (method.DeclaringType == _u.StringType)
         {
             _stringLiterals.Add("");
+            if (method.Name == "get_Chars")
+            {
+                MarkCoreExceptionReachable("System.NullReferenceException");
+                MarkCoreExceptionReachable("System.IndexOutOfRangeException");
+            }
+            else if (method.Name is "get_Length" or "GetRawStringData")
+            {
+                MarkCoreExceptionReachable("System.NullReferenceException");
+            }
+            else if (method.Name == "FastAllocateString")
+            {
+                MarkCoreExceptionReachable("System.OutOfMemoryException", includeCtor: false);
+            }
         }
         string decl = method.DeclaringType is DefinedTypeDesc d ? d.BaseFullName : method.DeclaringType.FullName;
+        if (decl == "System.Object" && method.Name == "GetType")
+        {
+            MarkCoreExceptionReachable("System.NullReferenceException");
+            MarkRuntimeTypeObjectsNeeded();
+        }
+        else if (decl == "System.Type" && method.Name is "GetTypeFromHandle" or "GetTypeFromSemanticId")
+        {
+            MarkRuntimeTypeObjectsNeeded();
+        }
+        else if (decl == "System.Array" && method.Name == "get_Length")
+        {
+            MarkCoreExceptionReachable("System.NullReferenceException");
+        }
+        else if (decl is "System.Span`1" or "System.ReadOnlySpan`1")
+        {
+            if (method.Name == "get_Item") MarkCoreExceptionReachable("System.IndexOutOfRangeException");
+            else if (method.Name == "Slice") MarkCoreExceptionReachable("System.ArgumentOutOfRangeException");
+        }
         if (decl == "System.Activator" && method.Name == "CreateDefaultInstance" && method.MethodTypeArgs.Length == 1)
         {
             var t = method.MethodTypeArgs[0];

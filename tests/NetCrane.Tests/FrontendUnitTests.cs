@@ -351,6 +351,41 @@ public class FrontendUnitTests
         var sizeOfSpan = FindStatic("System.Runtime.CompilerServices.Unsafe", "SizeOf", new[] { spanInt });
         Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, sizeOfSpan, out long szSpan));
         Assert.Equal(16, szSpan);
+
+        // Wave 1: SR.UsingResourceKeys() folds to 0 and SR.* getters fold directly to string literals
+        var srUsingKeys = FindStatic("System.SR", "UsingResourceKeys");
+        Assert.True(CompileTimeConstants.TryEvalZeroArgConstantCall(u, layout, GcKind.NetWasm, srUsingKeys, out long usingKeys));
+        Assert.Equal(0, usingKeys);
+
+        var srNullRef = FindStatic("System.SR", "get_Arg_NullReferenceException");
+        Assert.True(CompileTimeConstants.TryEvalConstantStringCall(u, layout, GcKind.NetWasm, srNullRef, out string nullRefMsg));
+        Assert.False(string.IsNullOrEmpty(nullRefMsg));
+    }
+
+    internal static int MinimalPureEntry() => 42;
+
+    [Fact]
+    public void Reachability_MinimalEntryPoint_OmitsUnneededExceptionsAndRuntimeTypeObjects()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testTypeHandle = u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"];
+        var testType = u.GetDefinedType(u.EntryAssembly, testTypeHandle, Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(MinimalPureEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+
+        Assert.False(world.NeedsRuntimeTypeObjects);
+        Assert.True(world.ReachableMethods.Count <= 10, $"Expected <= 10 reachable methods for pure Main() => 42, got {world.ReachableMethods.Count}");
+        Assert.DoesNotContain(world.ReachableTypes, t => t.FullName == "System.NullReferenceException");
+        Assert.DoesNotContain(world.ReachableMethods, m => m.DeclaringType.FullName == "System.SR");
+
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+        ctx.EmitGlobalTablesAndStartup();
+        Assert.False(ctx.Module.DataObjects.ContainsKey(CompilationContext.StaticTypeObjectsSymbol));
     }
 
     [Fact]
@@ -369,8 +404,9 @@ public class FrontendUnitTests
         // 1. CFG constant-folding must eliminate the Vector.IsHardwareAccelerated dead branch
         Assert.DoesNotContain(world.ReachableMethods, m => m.Name == nameof(AnalysisRegressionFixture.DeadSimdFallback));
 
-        // 2. Closed-world trimming must keep reachable method count tight (~1,200 seeded runtime methods vs >15k untrimmed)
-        Assert.True(world.ReachableMethods.Count < 2000, $"Expected tightly trimmed closed world, got {world.ReachableMethods.Count} reachable methods");
+        // 2. Closed-world trimming + demand-driven exception seeding must keep reachable methods tiny
+        Assert.False(world.NeedsRuntimeTypeObjects);
+        Assert.True(world.ReachableMethods.Count < 150, $"Expected tightly trimmed closed world (<150 methods), got {world.ReachableMethods.Count} reachable methods");
 
         // 3. Interprocedural safepoint analysis must keep pure recursive TreeNode.CheckSum GC-free
         //    while marking allocating MakeTree and its caller Entry as MayGc.
