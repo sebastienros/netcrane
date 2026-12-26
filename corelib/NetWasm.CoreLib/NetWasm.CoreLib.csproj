@@ -128,8 +128,11 @@
     <Compile Include="HResults.FileSystemWatcher.cs" />
     <Compile Include="Security/IPermission.cs" />
     <Compile Include="Security/ISecurityEncodable.cs" />
+    <Compile Include="Security/IStackWalk.cs" />
+    <Compile Include="Security/PermissionSet.cs" />
     <Compile Include="Security/SecurityElement.cs" />
     <Compile Include="Security/Permissions/CodeAccessSecurityAttribute.cs" />
+    <Compile Include="Security/Permissions/PermissionState.cs" />
     <Compile Include="Security/Permissions/SecurityAction.cs" />
     <Compile Include="Security/Permissions/SecurityAttribute.cs" />
     <Compile Include="Security/Permissions/SecurityPermissionAttribute.cs" />
@@ -1664,6 +1667,7 @@
     <Compile Include="Runtime/CompilerServices/TrueReadOnlyCollection.cs" />
     <Compile Include="Runtime/CompilerServices/ArrayLoops.cs" />
     <Compile Include="Runtime/CompilerServices/ReceiverFlowAudit.cs" />
+    <Compile Include="Runtime/CompilerServices/InBoundsIndex.cs" />
     <Compile Include="Runtime/CompilerServices/NonZeroAddress.cs" />
     <Compile Include="Runtime/CompilerServices/ObjectArrayDelegateAdapter.cs" />
     <Compile Include="Runtime/CompilerServices/RuntimeMemberExecution.cs" />

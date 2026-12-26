@@ -1,0 +1,7 @@
+# Upstream NetWasm baseline synced into NetCrane's vendored MIT / Apache-2.0 files.
+# Strictly allowlisted to src/NetWasm.CoreLib/ (MIT) and src/NetWasm.Runtime/collector/ (Apache-2.0 / MIT),
+# plus non-diverged vendored runtime headers. Never pulls Community-licensed compiler/SDK/toolchain files.
+# Updated automatically by scripts/sync-netwasm.sh.
+UPSTREAM_REPO=https://github.com/zion-sati/NetWasm.git
+UPSTREAM_TAG=v0.18.0
+UPSTREAM_COMMIT=e51384895fc104157252f57b44aa70643e13d936

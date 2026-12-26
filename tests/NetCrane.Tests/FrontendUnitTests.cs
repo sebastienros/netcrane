@@ -798,4 +798,43 @@ public class FrontendUnitTests
         Assert.Contains(insts, ins => ins.Op == NcirOp.VBitmask);
         Assert.Contains(insts, ins => ins.Op == NcirOp.VExtractLane);
     }
+
+    internal static int ArrayNativeLengthEntry(int[] src, int[] dst)
+    {
+        Array.Copy(src, dst, src.Length);
+        Array.Clear(src, 0, 1);
+        return Buffer.ByteLength(dst);
+    }
+
+    [Fact]
+    public void ArrayNativeLength_LowersInlineAsReadOnlyLoad()
+    {
+        using var u = new AssemblyUniverse();
+        u.Load(CoreLibPath(), typeof(FrontendUnitTests).Assembly.Location);
+        var layout = new TargetLayoutEngine(u);
+
+        var testType = u.GetDefinedType(u.EntryAssembly, u.EntryAssembly.TypesByFullName["NetCrane.Tests.FrontendUnitTests"], Array.Empty<TypeDesc>());
+        var entry = u.GetDeclaredMethods(testType).Single(m => m.Name == nameof(ArrayNativeLengthEntry));
+
+        var world = new ReachabilityAnalyzer(u, layout, GcKind.NetWasm).Analyze(entry);
+        var nativeLenMethod = world.ReachableMethods.Single(m =>
+            m.DeclaringType is DefinedTypeDesc dt && dt.BaseFullName == "System.Array" && m.Name == "get_NativeLength");
+        Assert.True(ReachabilityAnalyzer.IsReplacedIntrinsic(nativeLenMethod));
+
+        var typeTable = RuntimeTypeTableBuilder.Build(u, layout, world.ReachableTypes);
+        var ctx = new CompilationContext(u, world, layout, typeTable, GcKind.NetWasm, "speed");
+        Assert.True(InlineIntrinsics.CanInlineDirect(ctx, nativeLenMethod));
+        foreach (var m in world.ReachableMethods) MethodLowerer.LowerMethod(ctx, m);
+        ctx.EmitGlobalTablesAndStartup();
+
+        var clearMethod = world.ReachableMethods.Single(m =>
+            m.DeclaringType is DefinedTypeDesc dt && dt.BaseFullName == "System.Array" && m.Name == "Clear" && m.ParamTypes.Length == 3);
+        var clearFn = ctx.Module.Functions.Single(f => f.Name == clearMethod.SymbolName);
+        var insts = clearFn.Blocks.SelectMany(b => b.Insts).ToList();
+        Assert.Contains(insts, ins =>
+            ins.Op == NcirOp.Load &&
+            ins.C == (uint)TargetLayoutEngine.ArrayLengthOffset &&
+            ((NcirMemFlags)ins.Aux & NcirMemFlags.ReadOnly) != 0);
+    }
 }
+
