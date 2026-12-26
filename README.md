@@ -231,6 +231,17 @@ The automated test suite validates:
 - **CoreCLR differential oracle (`DifferentialOracleTests`)**: Builds IL once with `dotnet` and asserts identical exit code and byte-for-byte identical stdout between CoreCLR and NetCrane native executables.
 - **Linux CI gates**: `scripts/checksec.sh` enforces PIE/NX/Full-RELRO/stripped binaries and `scripts/size-check.sh` enforces strict binary-size regression budgets.
 
+### Syncing Upstream NetWasm (`CoreLib` & `collector/`)
+
+NetCrane pins its vendored MIT/Apache-2.0 baseline in [`UPSTREAM_NETWASM.txt`](UPSTREAM_NETWASM.txt). To pull a newer NetWasm release (strictly allowlisted to `src/NetWasm.CoreLib/` and `src/NetWasm.Runtime/collector/`, never touching Community-licensed compiler/SDK files):
+
+```bash
+./scripts/sync-netwasm.sh v0.18.0 --dry-run
+./scripts/sync-netwasm.sh v0.18.0
+```
+
+Changes to `runtime/netwasm/native_runtime.c` are reported rather than overwritten by default so NetCrane's OS multithreading and STW GC hooks stay intact for manual cherry-picking.
+
 ## Supported .NET Features
 
 - **Type System & OOP**: Classes, inheritance, O(1) indexed virtual/interface dispatch (with devirtualization and guarded bimorphic sites), canonical shared generics (`__Canon`) + value-type monomorphization, explicit interface implementations, Default Interface Methods, static abstract/virtual generic math, `is`/`as`/`castclass`, `typeof(T)`/`GetType()`/`Type.Name`/`IsAssignableFrom`, `MemberwiseClone`.

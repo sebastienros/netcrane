@@ -102,7 +102,7 @@ public static class InlineIntrinsics
         }
 
         // 6. Array
-        if (decl == "System.Array" && target.HasThis && name == "get_Length" && target.ParamTypes.Length == 0)
+        if (decl == "System.Array" && target.HasThis && name is "get_Length" or "get_NativeLength" && target.ParamTypes.Length == 0)
             return true;
 
         // 7. BitOperations
@@ -420,11 +420,12 @@ public static class InlineIntrinsics
         }
 
         // 6. Array
-        if (decl == "System.Array" && name == "get_Length")
+        if (decl == "System.Array" && name is "get_Length" or "get_NativeLength")
         {
             uint arr = thisVal!.Value;
             if (emitNullCheckOnThis) EmitInlineNullCheck(ctx, fn, arr);
-            return fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset, NcirMemFlags.ReadOnly);
+            uint len32 = fn.Load(NcirType.I32, arr, TargetLayoutEngine.ArrayLengthOffset, NcirMemFlags.ReadOnly);
+            return name == "get_NativeLength" ? fn.Conv("u_extend", NcirType.Ptr, len32) : len32;
         }
 
         // 7. BitOperations

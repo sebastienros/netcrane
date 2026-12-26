@@ -37,7 +37,19 @@ namespace System.Runtime.InteropServices.WebAssembly
             nuint alignment,
             nuint newSize) => 0;
 
-        public static void Free(nuint address) { }
+        // Frees a block lent to the host or received from it. While a synchronous export has an operation in progress
+        // the block is kept instead.
+        public static void Free(nuint address)
+        {
+            if (PlatformWorld.HasSynchronousExports() && SynchronousExportScope.KeepsFreedBlocks)
+            {
+                return;
+            }
+
+            FreeBlock(address);
+        }
+
+        private static void FreeBlock(nuint address) { }
 
         // Generated bindings for an async-lowered import: the status the call returned completes
         // at once when the subtask has returned, else when the event loop sees it return.
@@ -105,6 +117,16 @@ namespace System.Runtime.InteropServices.WebAssembly
             Action<T, nuint> lower,
             Action<nuint> release) =>
             WitFutures.Start(value, intrinsics, size, alignment, lower, release);
+
+        public static Threading.Tasks.Task LiftFuture(
+            int readable,
+            WitFutureIntrinsics intrinsics) =>
+            WitFutures.Read(readable, intrinsics);
+
+        public static int LowerFuture(
+            Threading.Tasks.Task value,
+            WitFutureIntrinsics intrinsics) =>
+            WitFutures.Start(value, intrinsics);
 
         // Generated bindings for a callback-lifted export: its start passes the export's Task and
         // the completion that lowers its result into task.return, and returns the callback code;

@@ -453,6 +453,9 @@ public static class IntrinsicLowerer
                 case "get_Length":
                     fn.Return(fn.Load(NcirType.I32, fn.UseVar(pVars[0]), TargetLayoutEngine.ArrayLengthOffset));
                     break;
+                case "get_NativeLength":
+                    fn.Return(fn.Conv("u_extend", NcirType.Ptr, fn.Load(NcirType.I32, fn.UseVar(pVars[0]), TargetLayoutEngine.ArrayLengthOffset)));
+                    break;
                 case "get_Rank":
                     fn.Return(fn.Call("array_rank", true, fn.UseVar(pVars[0]))!.Value);
                     break;

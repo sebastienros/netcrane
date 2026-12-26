@@ -104,6 +104,7 @@ typedef struct {
     u32 stack_trace;
 } FrameMarks;
 
+netwasm_address_t exception_cell_enter(netwasm_reference_t exception);
 static FrameMarks frame_marks_capture(void);
 static void frame_marks_restore(const FrameMarks *marks);
 static void root_frame_rewind(uintptr_t mark);
@@ -1463,17 +1464,22 @@ static void dispatch_exception(netwasm_reference_t exception)
                     continue;
                 }
             } else {
-                netwasm_reference_t saved_root = dispatch_root;
                 u32 saved_floor = filter_search_floor;
                 FrameMarks marks = frame_marks_capture();
-                filter_search_floor = token;
+                /* What the filter throws and catches itself takes dispatch_root, so a root frame above the marks keeps
+                   this exception until the filter has answered. */
+                netwasm_address_t cell = exception_cell_enter(exception);
+                /* The filter runs above every frame that is there now, those between the throw and this one included, and
+                   what it throws makes it false: only a frame it enters itself can catch it. */
+                filter_search_floor = exception_frame_top;
                 u32 accepted = netwasm_evaluate_filter(
                     clauses[clause].value,
                     exception,
                     frame->environment);
+                exception = *(const netwasm_reference_t *)(uintptr_t)cell;
                 frame_marks_restore(&marks);
                 filter_search_floor = saved_floor;
-                dispatch_root = saved_root;
+                dispatch_root = exception;
                 frame = &exception_frames[token - 1];
                 if (!accepted) {
                     continue;
@@ -1909,6 +1915,15 @@ static inline __attribute__((always_inline)) unsigned char *frame_arena_bytes(
     return (unsigned char *)(((uintptr_t)chunk->bytes + 15u) & ~(uintptr_t)15u);
 }
 
+/* A frame the arena cannot hold is a stack overflow, and fails fast as desktop .NET's does. No caller of a frame entry
+   checks its result, so returning no frame would let a method store its locals, roots and stackalloc blocks at
+   address 0 and run on. */
+static _Noreturn void frame_arena_exhausted(void)
+{
+    __builtin_trap();
+}
+
+/* Never returns NULL: a chunk it cannot allocate fails fast. */
 static void *frame_arena_allocate_slow(
     FrameArena *arena,
     size_t size)
@@ -1917,14 +1932,14 @@ static void *frame_arena_allocate_slow(
     if (chunk == NULL) {
         chunk = frame_arena_create_chunk(size);
         if (chunk == NULL) {
-            return NULL;
+            frame_arena_exhausted();
         }
     } else {
         FrameArenaChunk *next = chunk->next;
         if (next == NULL || next->capacity < size) {
             next = frame_arena_create_chunk(size);
             if (next == NULL) {
-                return NULL;
+                frame_arena_exhausted();
             }
             next->next = chunk->next;
             chunk->next = next;
@@ -2010,7 +2025,6 @@ static netwasm_address_t root_frame_enter_slow(size_t slot_bytes)
         size_t capacity = slot_bytes > ROOT_ARENA_INITIAL_CAPACITY
             ? slot_bytes : ROOT_ARENA_INITIAL_CAPACITY;
         void *initial = frame_arena_allocate_slow(arena, capacity);
-        if (initial == NULL) return 0;
         arena->cursor = (uintptr_t)initial + slot_bytes;
         return (netwasm_address_t)(uintptr_t)initial;
     }
@@ -2023,7 +2037,7 @@ NETWASM_EXPORT("root_frame_enter")
 netwasm_address_t root_frame_enter(u32 slot_count)
 {
     if ((size_t)slot_count > SIZE_MAX / sizeof(netwasm_reference_t)) {
-        return 0;
+        frame_arena_exhausted();
     }
     size_t slot_bytes = (size_t)slot_count * sizeof(netwasm_reference_t);
     /* Every managed root slot is published before a collecting safepoint. */
@@ -2080,9 +2094,7 @@ NETWASM_EXPORT("exception_cell_enter")
 netwasm_address_t exception_cell_enter(netwasm_reference_t exception)
 {
     netwasm_address_t cell = root_frame_enter(1);
-    if (cell != 0) {
-        *(netwasm_reference_t *)(uintptr_t)cell = exception;
-    }
+    *(netwasm_reference_t *)(uintptr_t)cell = exception;
     return cell;
 }
 
@@ -2107,18 +2119,15 @@ static inline __attribute__((always_inline)) unsigned char *value_frame_push(
     ValueFrame *frame;
     if (byte_count > UINT32_MAX - (alignment - 1u) ||
         byte_count > SIZE_MAX - (alignment - 1u)) {
-        return NULL;
+        frame_arena_exhausted();
     }
     aligned_count = (byte_count + alignment - 1u) & ~(alignment - 1u);
     if ((size_t)aligned_count > SIZE_MAX - sizeof(ValueFrame) - extra) {
-        return NULL;
+        frame_arena_exhausted();
     }
     frame = (ValueFrame *)frame_arena_allocate(
         &value_frame_arena,
         sizeof(ValueFrame) + (size_t)aligned_count + extra);
-    if (frame == NULL) {
-        return NULL;
-    }
     frame->previous = value_frame;
     frame->chunk = value_frame_arena.current;
     if (mapped) {
@@ -2165,16 +2174,13 @@ netwasm_address_t value_frame_enter_mapped(
     }
     if (reference_words == 1) {
         bytes = value_frame_push(byte_count, 0, 1, &aligned);
-        if (bytes == NULL) {
-            return 0;
-        }
         frame = value_frame;
         frame->references = first_references;
         frame->chunk = (FrameArenaChunk *)((uintptr_t)frame->chunk | VALUE_FRAME_MAPPED);
         return (netwasm_address_t)(uintptr_t)bytes;
     }
     if ((size_t)reference_words > (SIZE_MAX - sizeof(ValueFrame) - 15u) / sizeof(u64)) {
-        return 0;
+        frame_arena_exhausted();
     }
     /* A longer map's room is rounded up to sixteen too, so the frames entered
        after this one keep their bytes aligned. */
@@ -2183,9 +2189,6 @@ netwasm_address_t value_frame_enter_mapped(
         ((size_t)reference_words * sizeof(u64) + 15u) & ~(size_t)15u,
         1,
         &aligned);
-    if (bytes == NULL) {
-        return 0;
-    }
     frame = value_frame;
     /* The caller stores any later nonzero words before its first safepoint. */
     references = (u64 *)(void *)(bytes + aligned);
@@ -3231,20 +3234,63 @@ netwasm_reference_t allocate_uninitialized_value_array(
 }
 #endif
 
-NETWASM_EXPORT("allocate_rectangular_array")
-netwasm_reference_t allocate_rectangular_array(
+/* What the rectangular array allocators write into a shape's first length
+   when they return null: the exception the caller throws. */
+enum {
+    NETWASM_SHAPE_OUT_OF_MEMORY = 0,
+    NETWASM_SHAPE_NEGATIVE_LENGTH = 1,
+    NETWASM_SHAPE_BOUND_OVERFLOW = 2,
+    NETWASM_SHAPE_VALID = 3,
+};
+
+/* As CoreCLR's AllocateArrayEx, dimension by dimension, first to last: a
+   negative length (OverflowException) and a lower bound whose last index
+   passes int.MaxValue (ArgumentOutOfRangeException) fail where they are met,
+   as does an element count past 32 bits (out of memory); a length past
+   Array.MaxLength is out of memory only once every dimension passed. */
+static u32 rectangular_array_shape(
+    u32 rank, const u32 *lengths, const u32 *lower_bounds, u32 *total)
+{
+    int past_max_length = 0;
+    u64 count = 1;
+    for (u32 dimension = 0; dimension < rank; dimension++) {
+        int32_t length = (int32_t)lengths[dimension];
+        if (length < 0) {
+            return NETWASM_SHAPE_NEGATIVE_LENGTH;
+        }
+        if ((u32)length > NETWASM_ARRAY_MAX_LENGTH) {
+            past_max_length = 1;
+        }
+        if (lower_bounds != NULL && length > 0 &&
+            (int64_t)(int32_t)lower_bounds[dimension] + length - 1 > INT32_MAX) {
+            return NETWASM_SHAPE_BOUND_OVERFLOW;
+        }
+        count *= (u32)length;
+        if (count > UINT32_MAX) {
+            return NETWASM_SHAPE_OUT_OF_MEMORY;
+        }
+    }
+    if (past_max_length) {
+        return NETWASM_SHAPE_OUT_OF_MEMORY;
+    }
+    *total = (u32)count;
+    return NETWASM_SHAPE_VALID;
+}
+
+static netwasm_reference_t allocate_shaped_rectangular_array(
     u32 rank,
-    netwasm_address_t dimensions_address,
+    u32 *dimensions,
+    const u32 *lower_bounds,
     u32 type_id,
     u32 element_type_id,
     u32 element_size,
     u32 elements_are_references)
 {
     TypeDescriptor *element;
-    u32 *dimensions = (u32 *)(uintptr_t)dimensions_address;
     u32 *shape;
     u32 total = 1;
     u32 stride = 1;
+    u32 failure;
     netwasm_reference_t array;
     if (rank == 0 || rank > NETWASM_MAX_ARRAY_RANK || dimensions == NULL ||
         type_id >= type_capacity || !type_descriptors[type_id].registered ||
@@ -3259,22 +3305,19 @@ netwasm_reference_t allocate_rectangular_array(
         (elements_are_references != 0 && element_size != 0)) {
         __builtin_trap();
     }
-    for (u32 dimension = rank; dimension != 0; dimension--) {
-        u32 length = dimensions[dimension - 1];
-        if ((int32_t)length < 0) {
-            __builtin_trap();
-        }
-        if (length > 1073741823u ||
-            (length != 0 && total > 1073741823u / length)) {
-            return 0;
-        }
-        total *= length;
+    /* The shape first, as CoreCLR checks it, then its byte size against the
+       address space. */
+    failure = rectangular_array_shape(rank, dimensions, lower_bounds, &total);
+    if (failure != NETWASM_SHAPE_VALID) {
+        dimensions[0] = failure;
+        return 0;
     }
     if ((size_t)rank > SIZE_MAX / NETWASM_RECTANGULAR_ARRAY_DIMENSION_SIZE ||
         (elements_are_references != 0 &&
          (size_t)total > SIZE_MAX / sizeof(netwasm_reference_t)) ||
         (elements_are_references == 0 && element_size != 0 &&
          (size_t)total > SIZE_MAX / element_size)) {
+        dimensions[0] = NETWASM_SHAPE_OUT_OF_MEMORY;
         return 0;
     }
 
@@ -3292,6 +3335,7 @@ netwasm_reference_t allocate_rectangular_array(
         size_t bytes;
         if (element_bytes != 0 && (size_t)total >
                 (SIZE_MAX - data_offset - NETWASM_OBJECT_REFERENCE_SIZE) / element_bytes) {
+            dimensions[0] = NETWASM_SHAPE_OUT_OF_MEMORY;
             return 0;
         }
         bytes = data_offset + (size_t)total * element_bytes;
@@ -3305,6 +3349,7 @@ netwasm_reference_t allocate_rectangular_array(
                 (elements_are_references != 0 || element->value_contains_references));
         if (array == 0) {
             nc_gc_unlock();
+            dimensions[0] = NETWASM_SHAPE_OUT_OF_MEMORY;
             return 0;
         }
         *(u32 *)(uintptr_t)array = type_id;
@@ -3333,6 +3378,20 @@ netwasm_reference_t allocate_rectangular_array(
         nc_gc_unlock();
         return array;
     }
+}
+
+NETWASM_EXPORT("allocate_rectangular_array")
+netwasm_reference_t allocate_rectangular_array(
+    u32 rank,
+    netwasm_address_t dimensions_address,
+    u32 type_id,
+    u32 element_type_id,
+    u32 element_size,
+    u32 elements_are_references)
+{
+    return allocate_shaped_rectangular_array(
+        rank, (u32 *)(uintptr_t)dimensions_address, NULL, type_id,
+        element_type_id, element_size, elements_are_references);
 }
 
 NETWASM_EXPORT("array_rank")
@@ -3389,8 +3448,9 @@ netwasm_reference_t allocate_bounded_rectangular_array(
     u32 element_size,
     u32 elements_are_references)
 {
-    netwasm_reference_t array = allocate_rectangular_array(
-        rank, dimensions_address, type_id, element_type_id,
+    u32 *dimensions = (u32 *)(uintptr_t)dimensions_address;
+    netwasm_reference_t array = allocate_shaped_rectangular_array(
+        rank, dimensions, dimensions + rank, type_id, element_type_id,
         element_size, elements_are_references);
     if (array == 0) {
         return 0;

@@ -888,7 +888,7 @@ public sealed class ReachabilityAnalyzer
         {
             MarkRuntimeTypeObjectsNeeded();
         }
-        else if (decl == "System.Array" && method.Name == "get_Length")
+        else if (decl == "System.Array" && method.Name is "get_Length" or "get_NativeLength")
         {
             MarkCoreExceptionReachable("System.NullReferenceException");
         }
@@ -1005,7 +1005,7 @@ public sealed class ReachabilityAnalyzer
             return true;
         if (decl == "System.Type" && method.Name is "GetTypeFromHandle" or "GetTypeFromSemanticId" or "get_Name" or "get_FullName")
             return true;
-        if (decl == "System.Array" && method.Name is "get_Length" or "get_Rank" or "GetLength" or "GetLowerBound" or "InternalClone")
+        if (decl == "System.Array" && method.Name is "get_Length" or "get_NativeLength" or "get_Rank" or "GetLength" or "GetLowerBound" or "InternalClone")
             return true;
         if (decl == "System.IntPtr" && method.Name == "get_Size")
             return true;
