@@ -410,6 +410,29 @@ public static class CanonicalGenericsPass
         return false;
     }
 
+    private static bool TrimInfosMatch(MethodTrimInfo? a, MethodTrimInfo? b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is null || b is null) return false;
+        if (a.ReachableOffsets.Count != b.ReachableOffsets.Count) return false;
+        if (a.ForcedBranches.Count != b.ForcedBranches.Count) return false;
+        if (a.ReachableExceptionRegions.Count != b.ReachableExceptionRegions.Count) return false;
+        foreach (int off in a.ReachableOffsets)
+        {
+            if (!b.ReachableOffsets.Contains(off)) return false;
+        }
+        foreach (var kv in a.ForcedBranches)
+        {
+            if (!b.ForcedBranches.TryGetValue(kv.Key, out int target) || target != kv.Value)
+                return false;
+        }
+        foreach (int eh in a.ReachableExceptionRegions)
+        {
+            if (!b.ReachableExceptionRegions.Contains(eh)) return false;
+        }
+        return true;
+    }
+
     private static bool AnalyzeGroup(
         AssemblyUniverse u,
         ClosedWorld world,
@@ -432,6 +455,15 @@ public static class CanonicalGenericsPass
             genCtxs[i] = new GenericContext(u, dt.TypeArgs, members[i].MethodTypeArgs);
         }
 
+        // Verify all members agree on compile-time CFG trimming (ReachableOffsets, ForcedBranches, ReachableExceptionRegions)
+        // so that lowering the Representative with its MethodTrimInfo is 100% sound for every member in the group.
+        var repTrim = world.MethodTrimInfos.GetValueOrDefault(rep);
+        for (int i = 1; i < members.Count; i++)
+        {
+            var mTrim = world.MethodTrimInfos.GetValueOrDefault(members[i]);
+            if (!TrimInfosMatch(repTrim, mTrim)) return false;
+        }
+
         // Verify local variable layouts match across all members
         if (!body.LocalSignature.IsNil)
         {
@@ -447,9 +479,11 @@ public static class CanonicalGenericsPass
             }
         }
 
-        // Reject if any catch handler type differs across members
-        foreach (var eh in body.ExceptionRegions)
+        // Reject if any reachable catch handler type differs across members
+        for (int ehi = 0; ehi < body.ExceptionRegions.Length; ehi++)
         {
+            if (repTrim is not null && !repTrim.ReachableExceptionRegions.Contains(ehi)) continue;
+            var eh = body.ExceptionRegions[ehi];
             if (eh.Kind == ExceptionRegionKind.Catch && !eh.CatchType.IsNil)
             {
                 var c0 = u.ResolveTypeEntity(rep.Assembly, eh.CatchType, genCtxs[0]);
@@ -472,6 +506,12 @@ public static class CanonicalGenericsPass
         for (int idx = 0; idx < insts.Count; idx++)
         {
             var ins = insts[idx];
+            if (repTrim is not null && !repTrim.ReachableOffsets.Contains(ins.Offset))
+            {
+                Array.Clear(constrainedTypes);
+                Array.Clear(constrainedRef);
+                continue;
+            }
             if (ins.OpCode == IlOpCode.Constrained)
             {
                 var h = MetadataTokens.EntityHandle(ins.Token);

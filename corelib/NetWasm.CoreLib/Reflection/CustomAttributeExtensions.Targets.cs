@@ -84,7 +84,15 @@ public static partial class CustomAttributeExtensions
 
     public static IEnumerable<T> GetCustomAttributes<T>(this Assembly element) where T : Attribute
     {
-        return (IEnumerable<T>)GetCustomAttributes(element, typeof(T));
+        Attribute[] attrs = Attribute.GetCustomAttributes(element, typeof(T));
+        if (attrs.Length == 0)
+            return Array.Empty<T>();
+        if (attrs is T[] typed)
+            return typed;
+        var result = new T[attrs.Length];
+        for (int i = 0; i < attrs.Length; i++)
+            result[i] = (T)attrs[i];
+        return result;
     }
 
     public static IEnumerable<T> GetCustomAttributes<T>(this Module element) where T : Attribute

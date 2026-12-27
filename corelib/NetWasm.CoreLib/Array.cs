@@ -1359,7 +1359,11 @@ namespace System
         internal static CorElementType GetPrimitiveElementType(Array array) =>
             (CorElementType)InternalPrimitiveElementType(array);
 
+#if NETCRANE
+        private static int InternalPrimitiveElementType(Array array) => (int)GetPrimitiveType(InternalElementType(array));
+#else
         private static int InternalPrimitiveElementType(Array array) => throw new PlatformNotSupportedException();
+#endif
 
         // A primitive's element type, and an enum's underlying one, as upstream's
         // GetPrimitiveCorElementType reads them; any other type answers ELEMENT_TYPE_CLASS.
@@ -1660,8 +1664,20 @@ namespace System
         private static object InternalClone(Array array) =>
             throw new PlatformNotSupportedException();
 
+#if NETCRANE
+        internal static object InternalCloneRange(Array array, int offset, int length)
+        {
+            var dest = CreateInstance(InternalElementType(array), length);
+            if (length > 0)
+            {
+                Copy(array, offset, dest, 0, length);
+            }
+            return dest;
+        }
+#else
         internal static object InternalCloneRange(Array array, int offset, int length) =>
             throw new PlatformNotSupportedException();
+#endif
 
         public Collections.IEnumerator GetEnumerator()
         {

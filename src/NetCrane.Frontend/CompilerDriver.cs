@@ -62,9 +62,18 @@ public static class CompilerDriver
         }
     }
 
-    public static CompileReport Compile(CompileOptions options)
+    private sealed record FrontendSummary(
+        int ReachableTypes,
+        int AllocatedTypes,
+        int ReachableMethods,
+        int EmittedFunctions,
+        int StringLiterals,
+        string? SharedFrameworkDir,
+        List<string> ReferencedPInvokeModules,
+        TimeSpan FrontendTime);
+
+    private static FrontendSummary RunFrontend(CompileOptions options, string workDir, string ncirPath)
     {
-        var swTotal = Stopwatch.StartNew();
         var swFront = Stopwatch.StartNew();
 
         using var universe = new AssemblyUniverse();
@@ -73,47 +82,115 @@ public static class CompilerDriver
         var entryPoint = universe.ResolveEntryPoint();
         var layoutEngine = new TargetLayoutEngine(universe);
         var analyzer = new ReachabilityAnalyzer(universe, layoutEngine, options.Gc);
+        var swPhase = Stopwatch.StartNew();
         var world = analyzer.Analyze(entryPoint);
+        if (options.Verbose)
+            Console.Error.WriteLine($"[netcrane] Reachability: {world.ReachableTypes.Count} types ({world.AllocatedTypes.Count} alloc), {world.ReachableMethods.Count} methods, {world.VirtualCallTargets.Count} vcalls ({swPhase.ElapsedMilliseconds} ms)");
 
+        swPhase.Restart();
         var typeTable = RuntimeTypeTableBuilder.Build(universe, layoutEngine, world.ReachableTypes);
+        if (options.Verbose)
+            Console.Error.WriteLine($"[netcrane] TypeTable: {typeTable.Capacity} types, {typeTable.TableBytes.Length:N0} B ({swPhase.ElapsedMilliseconds} ms)");
 
+        swPhase.Restart();
         var ctx = new CompilationContext(universe, world, layoutEngine, typeTable, options.Gc, options.OptLevel);
+        if (options.Verbose)
+            Console.Error.WriteLine($"[netcrane] Context (NoGc={ctx.NoGcMethods.Count}, CanonGroups={ctx.CanonicalGenerics.Groups.Count}, Dedup={ctx.CanonicalGenerics.DeduplicatedMethodCount}) ({swPhase.ElapsedMilliseconds} ms)");
 
-        foreach (var method in world.ReachableMethods)
+        FileStream? funcStream = null;
+        try
         {
-            MethodLowerer.LowerMethod(ctx, method);
+            bool wantJson = !string.IsNullOrEmpty(options.EmitNcirPath) &&
+                options.EmitNcirPath.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+
+            if (!wantJson)
+            {
+                funcStream = File.Create(Path.Combine(workDir, "funcs.ncir.tmp"));
+                ctx.Module.EnableFunctionStreaming(funcStream);
+            }
+
+            swPhase.Restart();
+            int lowered = 0;
+            foreach (var method in world.ReachableMethods)
+            {
+                MethodLowerer.LowerMethod(ctx, method);
+                lowered++;
+                if (funcStream is not null && lowered % 1024 == 0)
+                    ctx.Module.FlushFunctions();
+                if (options.Verbose && lowered % 25000 == 0)
+                    Console.Error.WriteLine($"[netcrane] Lowered {lowered}/{world.ReachableMethods.Count} methods ({swPhase.ElapsedMilliseconds} ms)...");
+            }
+            if (options.Verbose)
+                Console.Error.WriteLine($"[netcrane] Lowered all {lowered} methods -> {ctx.Module.TotalFunctionCount} NCIR funcs ({swPhase.ElapsedMilliseconds} ms)");
+
+            swPhase.Restart();
+            ctx.EmitGlobalTablesAndStartup();
+            if (options.Verbose)
+                Console.Error.WriteLine($"[netcrane] Global tables & startup ({swPhase.ElapsedMilliseconds} ms)");
+
+            swPhase.Restart();
+            using (var fs = File.Create(ncirPath))
+            {
+                ctx.Module.WriteBinary(fs);
+            }
+            funcStream?.Dispose();
+            funcStream = null;
+            if (options.Verbose)
+                Console.Error.WriteLine($"[netcrane] Wrote NCIR {new FileInfo(ncirPath).Length:N0} B ({swPhase.ElapsedMilliseconds} ms)");
+            if (!string.IsNullOrEmpty(options.EmitNcirPath))
+            {
+                string emitFull = Path.GetFullPath(options.EmitNcirPath);
+                Directory.CreateDirectory(Path.GetDirectoryName(emitFull)!);
+                if (wantJson)
+                {
+                    using var efs = File.Create(emitFull);
+                    ctx.Module.WriteJson(efs);
+                }
+                else
+                {
+                    File.Copy(ncirPath, emitFull, overwrite: true);
+                }
+            }
+            swFront.Stop();
+
+            int emittedFunctions = ctx.Module.TotalFunctionCount;
+            if (options.Verbose)
+            {
+                Console.Error.WriteLine(
+                    $"[netcrane] Frontend: {world.ReachableTypes.Count} types ({world.AllocatedTypes.Count} allocated), " +
+                    $"{world.ReachableMethods.Count} methods -> {emittedFunctions} NCIR functions, " +
+                    $"{world.StringLiterals.Count} strings ({swFront.ElapsedMilliseconds} ms)");
+            }
+
+            return new FrontendSummary(
+                world.ReachableTypes.Count,
+                world.AllocatedTypes.Count,
+                world.ReachableMethods.Count,
+                emittedFunctions,
+                world.StringLiterals.Count,
+                universe.SharedFrameworkDir,
+                ctx.ReferencedPInvokeModules.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
+                swFront.Elapsed);
         }
+        finally
+        {
+            try { funcStream?.Dispose(); } catch { }
+            try { File.Delete(Path.Combine(workDir, "funcs.ncir.tmp")); } catch { }
+        }
+    }
 
-        ctx.EmitGlobalTablesAndStartup();
-
+    public static CompileReport Compile(CompileOptions options)
+    {
         string workDir = Path.Combine(Path.GetTempPath(), $"netcrane-{Guid.NewGuid():N}");
         Directory.CreateDirectory(workDir);
         try
         {
             string ncirPath = Path.Combine(workDir, "module.ncir");
-            using (var fs = File.Create(ncirPath))
-            {
-                ctx.Module.WriteBinary(fs);
-            }
-            if (!string.IsNullOrEmpty(options.EmitNcirPath))
-            {
-                string emitFull = Path.GetFullPath(options.EmitNcirPath);
-                Directory.CreateDirectory(Path.GetDirectoryName(emitFull)!);
-                using var efs = File.Create(emitFull);
-                if (emitFull.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
-                    ctx.Module.WriteJson(efs);
-                else
-                    ctx.Module.WriteBinary(efs);
-            }
-            swFront.Stop();
+            var front = RunFrontend(options, workDir, ncirPath);
 
-            if (options.Verbose)
-            {
-                Console.Error.WriteLine(
-                    $"[netcrane] Frontend: {world.ReachableTypes.Count} types ({world.AllocatedTypes.Count} allocated), " +
-                    $"{world.ReachableMethods.Count} methods -> {ctx.Module.Functions.Count} NCIR functions, " +
-                    $"{world.StringLiterals.Count} strings ({swFront.ElapsedMilliseconds} ms)");
-            }
+            // Release frontend object graphs before launching the Rust Cranelift codegen backend
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
 
             // Step 2: Run Rust Cranelift codegen backend (NCIR -> CLIF -> native object)
             var swClif = Stopwatch.StartNew();
@@ -215,7 +292,40 @@ public static class CompilerDriver
                     libRt,
                     libGc,
                     libNative,
-                    "-Wl,--end-group",
+                    "-Wl,--end-group"
+                });
+
+                // Auto-link .NET shared framework native PAL libraries (libSystem.Native.so, OpenSsl, Compression, etc.) when referenced by P/Invokes
+                if (!string.IsNullOrEmpty(front.SharedFrameworkDir) && front.ReferencedPInvokeModules.Count > 0)
+                {
+                    var extraPalLibs = new List<string>();
+                    foreach (var mod in front.ReferencedPInvokeModules)
+                    {
+                        if (mod.Equals("libc", StringComparison.OrdinalIgnoreCase) ||
+                            mod.Equals("libm", StringComparison.OrdinalIgnoreCase) ||
+                            mod.Equals("netcrane_native", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string baseName = mod.EndsWith(".so", StringComparison.OrdinalIgnoreCase) ? mod : mod + ".so";
+                        string candidate = Path.Combine(front.SharedFrameworkDir, baseName);
+                        if (!File.Exists(candidate) && !baseName.StartsWith("lib", StringComparison.OrdinalIgnoreCase))
+                            candidate = Path.Combine(front.SharedFrameworkDir, "lib" + baseName);
+                        if (File.Exists(candidate))
+                            extraPalLibs.Add(candidate);
+                    }
+                    if (extraPalLibs.Count > 0)
+                    {
+                        linkArgs.Add($"-Wl,-rpath,{front.SharedFrameworkDir}");
+                        if (!HasLld.Value)
+                        {
+                            linkArgs.Add("-Wl,--copy-dt-needed-entries");
+                        }
+                        linkArgs.AddRange(extraPalLibs);
+                        linkArgs.AddRange(ResolveTransitivePalLibs(extraPalLibs));
+                    }
+                }
+
+                linkArgs.AddRange(new[]
+                {
                     "-lm",
                     "-lpthread",
                     "-o", outFull
@@ -231,13 +341,13 @@ public static class CompilerDriver
             }
 
             return new CompileReport(
-                world.ReachableTypes.Count,
-                world.AllocatedTypes.Count,
-                world.ReachableMethods.Count,
-                ctx.Module.Functions.Count,
-                world.StringLiterals.Count,
+                front.ReachableTypes,
+                front.AllocatedTypes,
+                front.ReachableMethods,
+                front.EmittedFunctions,
+                front.StringLiterals,
                 outBytes,
-                swFront.Elapsed,
+                front.FrontendTime,
                 swClif.Elapsed,
                 swLink.Elapsed);
         }
@@ -269,5 +379,48 @@ public static class CompilerDriver
         {
             throw new InvalidOperationException($"{label} failed (exit {proc.ExitCode}):\n{stderr}\n{stdout}");
         }
+    }
+
+    private static List<string> ResolveTransitivePalLibs(List<string> palLibs)
+    {
+        var seen = new HashSet<string>(palLibs, StringComparer.Ordinal);
+        var result = new List<string>();
+        try
+        {
+            var psi = new ProcessStartInfo("ldd")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            foreach (var lib in palLibs) psi.ArgumentList.Add(lib);
+            using var proc = Process.Start(psi);
+            if (proc is null) return result;
+            string stdout = proc.StandardOutput.ReadToEnd();
+            proc.WaitForExit(5000);
+            foreach (var line in stdout.Split('\n'))
+            {
+                int arrow = line.IndexOf("=>", StringComparison.Ordinal);
+                if (arrow < 0) continue;
+                int paren = line.IndexOf('(', arrow + 2);
+                string path = (paren > arrow ? line.Substring(arrow + 2, paren - arrow - 2) : line.Substring(arrow + 2)).Trim();
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) continue;
+                string fileName = Path.GetFileName(path);
+                if (fileName.StartsWith("libc.so", StringComparison.Ordinal) ||
+                    fileName.StartsWith("libm.so", StringComparison.Ordinal) ||
+                    fileName.StartsWith("libpthread.so", StringComparison.Ordinal) ||
+                    fileName.StartsWith("libdl.so", StringComparison.Ordinal) ||
+                    fileName.StartsWith("librt.so", StringComparison.Ordinal) ||
+                    fileName.StartsWith("ld-linux", StringComparison.Ordinal))
+                    continue;
+                if (seen.Add(path))
+                    result.Add(path);
+            }
+        }
+        catch
+        {
+            // Best-effort; --copy-dt-needed-entries covers GNU ld fallback
+        }
+        return result;
     }
 }

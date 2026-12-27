@@ -89,6 +89,15 @@ namespace System.Runtime.InteropServices.WebAssembly
         [DllImport(Lib, EntryPoint = "netcrane_fs_listdir")]
         internal static extern int FsListDir(byte* path, int pathLen, byte* outBuf, int cap);
 
+        [DllImport(Lib, EntryPoint = "netcrane_fs_readlink")]
+        internal static extern int FsReadLink(byte* path, int pathLen, byte* outBuf, int cap);
+
+        [DllImport(Lib, EntryPoint = "netcrane_fs_symlink")]
+        internal static extern int FsSymLink(byte* path, int pathLen, byte* target, int targetLen);
+
+        [DllImport(Lib, EntryPoint = "netcrane_fs_settimes")]
+        internal static extern int FsSetTimes(byte* path, int pathLen, int setAtime, long atimeTicks, int setMtime, long mtimeTicks);
+
         [DllImport(Lib, EntryPoint = "netcrane_thread_current_id")]
         internal static extern int ThreadCurrentId();
 
@@ -127,6 +136,30 @@ namespace System.Runtime.InteropServices.WebAssembly
 
         [DllImport(Lib, EntryPoint = "netcrane_monitor_pulse_all")]
         internal static extern int MonitorPulseAll(long handle);
+
+        [DllImport(Lib, EntryPoint = "netcrane_get_errno")]
+        internal static extern int GetErrno();
+
+        [DllImport(Lib, EntryPoint = "netcrane_set_errno")]
+        internal static extern void SetErrno(int value);
+
+        [DllImport(Lib, EntryPoint = "netcrane_get_last_pinvoke_error")]
+        internal static extern int GetLastPInvokeError();
+
+        [DllImport(Lib, EntryPoint = "netcrane_set_last_pinvoke_error")]
+        internal static extern void SetLastPInvokeError(int value);
+
+        [DllImport(Lib, EntryPoint = "netcrane_memmove")]
+        internal static extern void Memmove(void* dst, void* src, nuint len);
+
+        [DllImport(Lib, EntryPoint = "netcrane_memzero")]
+        internal static extern void Memzero(void* dst, nuint len);
+
+        [DllImport(Lib, EntryPoint = "netcrane_memset")]
+        internal static extern void Memset(void* dst, int value, nuint len);
+
+        [DllImport(Lib, EntryPoint = "netcrane_getpid")]
+        internal static extern int GetPid();
     }
 
     public sealed class NativePosixPlatform : NetWasmPlatform
@@ -476,6 +509,52 @@ namespace System.Runtime.InteropServices.WebAssembly
             }
             entries = list.ToArray();
             return FileSystemError.None;
+        }
+
+        public override FileSystemError ReadLink(string path, out string target)
+        {
+            target = string.Empty;
+            byte[] utf8 = Encoding.UTF8.GetBytes(path);
+            byte[] buf = new byte[4096];
+            int rc;
+            fixed (byte* p = utf8)
+            fixed (byte* b = buf)
+            {
+                rc = NetCraneNative.FsReadLink(p, utf8.Length, b, buf.Length);
+            }
+            if (rc < 0) return MapErrno(rc);
+            target = Encoding.UTF8.GetString(buf, 0, rc);
+            return FileSystemError.None;
+        }
+
+        public override FileSystemError CreateSymbolicLink(string path, string target)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(path);
+            byte[] tutf8 = Encoding.UTF8.GetBytes(target);
+            int rc;
+            fixed (byte* p = utf8)
+            fixed (byte* t = tutf8)
+            {
+                rc = NetCraneNative.FsSymLink(p, utf8.Length, t, tutf8.Length);
+            }
+            return rc < 0 ? MapErrno(rc) : FileSystemError.None;
+        }
+
+        public override FileSystemError SetTimes(string path, DateTime? lastAccessTimeUtc, DateTime? lastWriteTimeUtc)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(path);
+            int rc;
+            fixed (byte* p = utf8)
+            {
+                rc = NetCraneNative.FsSetTimes(
+                    p,
+                    utf8.Length,
+                    lastAccessTimeUtc.HasValue ? 1 : 0,
+                    lastAccessTimeUtc.HasValue ? lastAccessTimeUtc.Value.ToUniversalTime().Ticks : 0,
+                    lastWriteTimeUtc.HasValue ? 1 : 0,
+                    lastWriteTimeUtc.HasValue ? lastWriteTimeUtc.Value.ToUniversalTime().Ticks : 0);
+            }
+            return rc < 0 ? MapErrno(rc) : FileSystemError.None;
         }
     }
 }

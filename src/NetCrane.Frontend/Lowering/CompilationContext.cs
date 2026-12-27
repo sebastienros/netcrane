@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 using System.Buffers.Binary;
+using System.Reflection;
+using System.Reflection.Metadata;
 using System.Text;
 using NetCrane.Frontend.Analysis;
 using NetCrane.Frontend.IR;
@@ -45,6 +47,8 @@ public sealed class CompilationContext
     private readonly Dictionary<MethodDesc, string> _dispatchStubSymbols = new();
     private readonly Dictionary<MethodDesc, int> _vtableSlots = new();
     private readonly List<MethodDesc> _vtableSlotMethods = new();
+    private readonly Dictionary<int, HashSet<int>> _vtableUsedSlotsByType = new();
+    private int _vtableColoredSlotCount;
     private readonly Dictionary<MethodDesc, string> _unboxThunkSymbols = new();
     private readonly Dictionary<MethodDesc, string> _delegateTrampolineSymbols = new();
     private readonly Dictionary<string, string> _coldThrowHelpers = new(StringComparer.Ordinal);
@@ -52,7 +56,7 @@ public sealed class CompilationContext
     private readonly Dictionary<MethodDesc, int> _stackTraceMethodIds = new();
     private readonly List<(int Id, string DisplayName)> _stackTraceEntries = new();
 
-    public int VTableSlotCount => _vtableSlotMethods.Count;
+    public int VTableSlotCount => _vtableColoredSlotCount;
     public int StackTraceMethodCount => _stackTraceEntries.Count;
 
     public const string TypeTableSymbol = "nc_runtime_type_table";
@@ -182,14 +186,23 @@ public sealed class CompilationContext
         return (ps.ToArray(), new[] { ToNcirScalarType(m.ReturnType) });
     }
 
-    public void EnsurePInvokeExtern(MethodDesc m)
+    public HashSet<string> ReferencedPInvokeModules { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool EnsurePInvokeExtern(MethodDesc m)
     {
+        if (!string.IsNullOrEmpty(m.DllImportModule))
+            ReferencedPInvokeModules.Add(m.DllImportModule);
         string entry = m.DllImportEntryPoint!;
         var ps = m.ParamTypes.Select(ToPInvokeNcirType).ToArray();
-        var rets = m.ReturnType.Primitive == PrimitiveKind.Void
+        var rets = m.ReturnType.Primitive == PrimitiveKind.Void || m.ReturnType.IsStruct
             ? Array.Empty<NcirType>()
             : new[] { ToPInvokeNcirType(m.ReturnType) };
+        if (Module.ExternFuncs.TryGetValue(entry, out var existing))
+        {
+            return existing.Params.SequenceEqual(ps) && existing.Returns.SequenceEqual(rets);
+        }
         Module.DeclareExtern(entry, ps, rets);
+        return true;
     }
 
     private void DeclareRuntimeExterns()
@@ -205,6 +218,7 @@ public sealed class CompilationContext
         Module.DeclareExtern("type_base_id", new[] { NcirType.I32 }, new[] { NcirType.I32 });
         Module.DeclareExtern("type_is_assignable", new[] { NcirType.I32, NcirType.I32 }, new[] { NcirType.I32 });
         Module.DeclareExtern("is_assignable", new[] { NcirType.Ptr, NcirType.I32 }, new[] { NcirType.I32 });
+        Module.DeclareExtern("is_unbox_compatible", new[] { NcirType.Ptr, NcirType.I32 }, new[] { NcirType.I32 });
 
         // Pay-for-play stack trace hooks (emitted only when World.NeedsStackTraces is true)
         Module.DeclareExtern("stack_trace_initialize", new[] { NcirType.I32, NcirType.I32 }, Array.Empty<NcirType>());
@@ -248,20 +262,26 @@ public sealed class CompilationContext
         Module.DeclareExtern("allocate_reference_array", new[] { NcirType.I32, NcirType.I32, NcirType.I32 }, new[] { NcirType.Ptr });
         Module.DeclareExtern("allocate_value_array", new[] { NcirType.I32, NcirType.I32, NcirType.I32, NcirType.I32 }, new[] { NcirType.Ptr });
         Module.DeclareExtern("allocate_uninitialized_value_array", new[] { NcirType.I32, NcirType.I32, NcirType.I32, NcirType.I32 }, new[] { NcirType.Ptr });
-        Module.DeclareExtern("allocate_rectangular_array", new[] { NcirType.I32, NcirType.I32, NcirType.I32, NcirType.Ptr, NcirType.I32 }, new[] { NcirType.Ptr });
+        Module.DeclareExtern("allocate_rectangular_array", new[] { NcirType.I32, NcirType.Ptr, NcirType.I32, NcirType.I32, NcirType.I32, NcirType.I32 }, new[] { NcirType.Ptr });
         Module.DeclareExtern("boxed_value_clone", new[] { NcirType.Ptr }, new[] { NcirType.Ptr });
         Module.DeclareExtern("object_contains_references", new[] { NcirType.Ptr }, new[] { NcirType.I32 });
         Module.DeclareExtern("object_clone", new[] { NcirType.Ptr }, new[] { NcirType.Ptr });
         Module.DeclareExtern("object_identity_hash", new[] { NcirType.Ptr }, new[] { NcirType.I32 });
         Module.DeclareExtern("runtime_helpers_equals", new[] { NcirType.Ptr, NcirType.Ptr }, new[] { NcirType.I32 });
+        Module.DeclareExtern("value_type_hash_code", new[] { NcirType.Ptr }, new[] { NcirType.I32 });
+        Module.DeclareExtern("netcrane_get_errno", Array.Empty<NcirType>(), new[] { NcirType.I32 });
+        Module.DeclareExtern("netcrane_set_errno", new[] { NcirType.I32 }, Array.Empty<NcirType>());
+        Module.DeclareExtern("netcrane_set_last_pinvoke_error", new[] { NcirType.I32 }, Array.Empty<NcirType>());
 
         // Array helpers
         Module.DeclareExtern("array_copy", new[] { NcirType.Ptr, NcirType.I32, NcirType.Ptr, NcirType.I32, NcirType.I32 }, new[] { NcirType.I32 });
         Module.DeclareExtern("array_clear", new[] { NcirType.Ptr, NcirType.I32, NcirType.I32 }, Array.Empty<NcirType>());
-        Module.DeclareExtern("array_clone", new[] { NcirType.Ptr }, new[] { NcirType.Ptr });
+        Module.DeclareExtern("array_clone", new[] { NcirType.Ptr, NcirType.I32, NcirType.I32 }, new[] { NcirType.Ptr });
         Module.DeclareExtern("array_rank", new[] { NcirType.Ptr }, new[] { NcirType.I32 });
         Module.DeclareExtern("array_get_length", new[] { NcirType.Ptr, NcirType.I32 }, new[] { NcirType.I32 });
         Module.DeclareExtern("array_get_lower_bound", new[] { NcirType.Ptr, NcirType.I32 }, new[] { NcirType.I32 });
+        Module.DeclareExtern("array_get_value", new[] { NcirType.Ptr, NcirType.I32, NcirType.I32, NcirType.Ptr }, new[] { NcirType.Ptr });
+        Module.DeclareExtern("array_set_value", new[] { NcirType.Ptr, NcirType.I32, NcirType.Ptr, NcirType.I32, NcirType.Ptr }, new[] { NcirType.I32 });
 
         // GC & Handles & Write Barriers & Finalization
         Module.DeclareExtern("collect", Array.Empty<NcirType>(), Array.Empty<NcirType>());
@@ -364,11 +384,16 @@ public sealed class CompilationContext
         {
             var fl = Layout.GetLayout(field.FieldType);
             int sz = Math.Max(8, TargetLayoutEngine.AlignUp(fl.StorageSize, 8));
-            if (field.HasFieldRva && field.RvaData is not null)
+            if (field.HasFieldRva && field.FieldRva != 0)
             {
+                var sec = field.Assembly.PeReader.GetSectionData(field.FieldRva);
                 var init = new byte[Math.Max(sz, fl.StorageSize)];
-                int copyLen = Math.Min(fl.StorageSize, field.RvaData.Length);
-                Array.Copy(field.RvaData, init, copyLen);
+                int copyLen = Math.Min(fl.StorageSize, sec.Length);
+                if (copyLen > 0)
+                {
+                    var bytes = sec.GetReader(0, copyLen).ReadBytes(copyLen);
+                    Array.Copy(bytes, init, copyLen);
+                }
                 Module.AddData(new NcirDataObject
                 {
                     Name = sym,
@@ -468,6 +493,207 @@ public sealed class CompilationContext
         ByRefTypeDesc b => $"{FormatTypeShortName(b.ElementType)}&",
         _ => t.FullName
     };
+
+    private readonly Dictionary<DefinedTypeDesc, string> _enumMetadataSymbols = new();
+    private bool _emittedEnumMetadataTable;
+    private bool _emittedSzArrayMetaByElem;
+
+    public string EnsureEnumMetadata(DefinedTypeDesc enumType)
+    {
+        if (_enumMetadataSymbols.TryGetValue(enumType, out var existing)) return existing;
+        int tid = GetTypeId(enumType);
+        string metaSym = $"nc_enum_meta_{tid}";
+        _enumMetadataSymbols[enumType] = metaSym;
+
+        int tc = (enumType.EnumUnderlyingType?.Primitive ?? PrimitiveKind.Int32) switch
+        {
+            PrimitiveKind.SByte => 1,
+            PrimitiveKind.Byte => 2,
+            PrimitiveKind.Int16 => 3,
+            PrimitiveKind.UInt16 => 4,
+            PrimitiveKind.Int32 => 5,
+            PrimitiveKind.UInt32 => 6,
+            PrimitiveKind.Int64 => 7,
+            PrimitiveKind.UInt64 => 8,
+            PrimitiveKind.Char => 9,
+            _ => 5
+        };
+
+        var r = enumType.Assembly.Reader;
+        var td = r.GetTypeDefinition(enumType.Handle);
+        bool hasFlags = false;
+        foreach (var cah in td.GetCustomAttributes())
+        {
+            var ca = r.GetCustomAttribute(cah);
+            if (ca.Constructor.Kind == HandleKind.MemberReference)
+            {
+                var mr = r.GetMemberReference((MemberReferenceHandle)ca.Constructor);
+                if (mr.Parent.Kind == HandleKind.TypeReference)
+                {
+                    var tr = r.GetTypeReference((TypeReferenceHandle)mr.Parent);
+                    if (r.GetString(tr.Name) == "FlagsAttribute" && r.GetString(tr.Namespace) == "System")
+                    {
+                        hasFlags = true;
+                        break;
+                    }
+                }
+                else if (mr.Parent.Kind == HandleKind.TypeDefinition)
+                {
+                    var atd = r.GetTypeDefinition((TypeDefinitionHandle)mr.Parent);
+                    if (r.GetString(atd.Name) == "FlagsAttribute" && r.GetString(atd.Namespace) == "System")
+                    {
+                        hasFlags = true;
+                        break;
+                    }
+                }
+            }
+            else if (ca.Constructor.Kind == HandleKind.MethodDefinition)
+            {
+                var amd = r.GetMethodDefinition((MethodDefinitionHandle)ca.Constructor);
+                var atd = r.GetTypeDefinition(amd.GetDeclaringType());
+                if (r.GetString(atd.Name) == "FlagsAttribute" && r.GetString(atd.Namespace) == "System")
+                {
+                    hasFlags = true;
+                    break;
+                }
+            }
+        }
+
+        var entries = new List<(ulong Val, int Order, string Name)>();
+        int order = 0;
+        foreach (var fh in td.GetFields())
+        {
+            var fd = r.GetFieldDefinition(fh);
+            if ((fd.Attributes & (FieldAttributes.Static | FieldAttributes.Literal)) != (FieldAttributes.Static | FieldAttributes.Literal))
+                continue;
+            var defVal = fd.GetDefaultValue();
+            if (defVal.IsNil) continue;
+            var c = r.GetConstant(defVal);
+            var br = r.GetBlobReader(c.Value);
+            ulong raw = c.TypeCode switch
+            {
+                ConstantTypeCode.SByte => (byte)br.ReadSByte(),
+                ConstantTypeCode.Byte => br.ReadByte(),
+                ConstantTypeCode.Int16 => (ushort)br.ReadInt16(),
+                ConstantTypeCode.UInt16 => br.ReadUInt16(),
+                ConstantTypeCode.Char => br.ReadChar(),
+                ConstantTypeCode.Int32 => (uint)br.ReadInt32(),
+                ConstantTypeCode.UInt32 => br.ReadUInt32(),
+                ConstantTypeCode.Int64 => (ulong)br.ReadInt64(),
+                ConstantTypeCode.UInt64 => br.ReadUInt64(),
+                _ => 0UL
+            };
+            entries.Add((raw, order++, r.GetString(fd.Name)));
+        }
+        entries.Sort((a, b) =>
+        {
+            int cmp = a.Val.CompareTo(b.Val);
+            return cmp != 0 ? cmp : a.Order.CompareTo(b.Order);
+        });
+
+        var metaBytes = new byte[32];
+        BinaryPrimitives.WriteInt32LittleEndian(metaBytes.AsSpan(0, 4), 1);
+        BinaryPrimitives.WriteInt32LittleEndian(metaBytes.AsSpan(4, 4), tc);
+        BinaryPrimitives.WriteInt32LittleEndian(metaBytes.AsSpan(8, 4), (hasFlags ? 1 : 0) | 2 | 4);
+        BinaryPrimitives.WriteInt32LittleEndian(metaBytes.AsSpan(12, 4), entries.Count);
+        var metaObj = new NcirDataObject
+        {
+            Name = metaSym,
+            Writable = false,
+            Align = 8,
+            Bytes = metaBytes
+        };
+
+        if (entries.Count > 0)
+        {
+            string valsSym = $"nc_enum_vals_{tid}";
+            var valsBytes = new byte[entries.Count * 8];
+            for (int i = 0; i < entries.Count; i++)
+                BinaryPrimitives.WriteUInt64LittleEndian(valsBytes.AsSpan(i * 8, 8), entries[i].Val);
+            Module.AddData(new NcirDataObject
+            {
+                Name = valsSym,
+                Writable = false,
+                Align = 8,
+                Bytes = valsBytes
+            });
+
+            string namesSym = $"nc_enum_names_{tid}";
+            var namesObj = new NcirDataObject
+            {
+                Name = namesSym,
+                Writable = false,
+                Align = 8,
+                Bytes = new byte[entries.Count * 8]
+            };
+            for (int i = 0; i < entries.Count; i++)
+            {
+                string strSym = InternStringLiteral(entries[i].Name);
+                namesObj.Relocs.Add(new NcirDataReloc((uint)(i * 8), "data", strSym));
+            }
+            Module.AddData(namesObj);
+
+            metaObj.Relocs.Add(new NcirDataReloc(16, "data", valsSym));
+            metaObj.Relocs.Add(new NcirDataReloc(24, "data", namesSym));
+        }
+
+        Module.AddData(metaObj);
+        return metaSym;
+    }
+
+    public string EnsureEnumMetadataTable()
+    {
+        const string sym = "nc_enum_meta_by_type";
+        if (_emittedEnumMetadataTable) return sym;
+        _emittedEnumMetadataTable = true;
+
+        var tbl = new NcirDataObject
+        {
+            Name = sym,
+            Writable = false,
+            Align = 8,
+            Bytes = new byte[TypeTable.Capacity * 8]
+        };
+        for (int i = 0; i < TypeTable.OrderedTypes.Count; i++)
+        {
+            if (TypeTable.OrderedTypes[i] is DefinedTypeDesc dt && dt.IsEnum && !dt.ContainsGenericParameters)
+            {
+                string metaSym = EnsureEnumMetadata(dt);
+                tbl.Relocs.Add(new NcirDataReloc((uint)((i + 1) * 8), "data", metaSym));
+            }
+        }
+        Module.AddData(tbl);
+        return sym;
+    }
+
+    public string EnsureSzArrayMetaByElemTable()
+    {
+        const string sym = "nc_szarray_meta_by_elem";
+        if (_emittedSzArrayMetaByElem) return sym;
+        _emittedSzArrayMetaByElem = true;
+
+        var bytes = new byte[TypeTable.Capacity * 8];
+        for (int i = 0; i < TypeTable.OrderedTypes.Count; i++)
+        {
+            if (TypeTable.OrderedTypes[i] is SzArrayTypeDesc sz)
+            {
+                int elemTid = TryGetTypeId(sz.ElementType);
+                if (elemTid <= 0 || elemTid >= TypeTable.Capacity) continue;
+                int arrTid = i + 1;
+                int elemSz = sz.ElementType.IsValueType ? Layout.GetLayout(sz.ElementType).StorageSize : 0;
+                BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(elemTid * 8, 4), arrTid);
+                BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(elemTid * 8 + 4, 4), elemSz);
+            }
+        }
+        Module.AddData(new NcirDataObject
+        {
+            Name = sym,
+            Writable = false,
+            Align = 8,
+            Bytes = bytes
+        });
+        return sym;
+    }
 
     public string? GetCctorGuardSymbol(DefinedTypeDesc dt)
     {
@@ -772,10 +998,47 @@ public sealed class CompilationContext
 
     private int GetOrAssignVTableSlot(MethodDesc vcall)
     {
-        if (_vtableSlots.TryGetValue(vcall, out int slot)) return slot;
-        slot = _vtableSlotMethods.Count;
+        if (_vtableSlots.TryGetValue(vcall, out int existing)) return existing;
+
+        // Greedy selector coloring: pick the smallest non-negative slot unused by every concrete type
+        // participating in this virtual/interface call. Shrinks vtable tables by 100x+ on large apps.
+        var targetTypeIds = new List<int>();
+        if (World.DispatchMap.TryGetValue(vcall, out var targets))
+        {
+            foreach (var (concreteType, _) in targets)
+            {
+                int cid = TryGetTypeId(concreteType);
+                if (cid > 0) targetTypeIds.Add(cid);
+            }
+        }
+
+        int slot = 0;
+        while (true)
+        {
+            bool conflict = false;
+            for (int i = 0; i < targetTypeIds.Count; i++)
+            {
+                if (_vtableUsedSlotsByType.TryGetValue(targetTypeIds[i], out var used) && used.Contains(slot))
+                {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (!conflict) break;
+            slot++;
+        }
+
+        for (int i = 0; i < targetTypeIds.Count; i++)
+        {
+            int cid = targetTypeIds[i];
+            if (!_vtableUsedSlotsByType.TryGetValue(cid, out var used))
+                _vtableUsedSlotsByType[cid] = used = new HashSet<int>();
+            used.Add(slot);
+        }
+
         _vtableSlots[vcall] = slot;
         _vtableSlotMethods.Add(vcall);
+        if (slot + 1 > _vtableColoredSlotCount) _vtableColoredSlotCount = slot + 1;
         return slot;
     }
 
@@ -826,13 +1089,14 @@ public sealed class CompilationContext
 
     private void EmitVTables()
     {
-        int slotCount = _vtableSlotMethods.Count;
-        // Build per-type slot vectors (only for concrete types participating in >= 1 polymorphic vcall)
+        int slotCount = _vtableColoredSlotCount;
+        // Build per-type colored slot vectors (only for concrete types participating in >= 1 polymorphic vcall)
         var slotsByType = new Dictionary<int, string?[]>();
 
-        for (int slot = 0; slot < slotCount; slot++)
+        for (int mIdx = 0; mIdx < _vtableSlotMethods.Count; mIdx++)
         {
-            var vcall = _vtableSlotMethods[slot];
+            var vcall = _vtableSlotMethods[mIdx];
+            int slot = _vtableSlots[vcall];
             if (!World.DispatchMap.TryGetValue(vcall, out var targets)) continue;
             foreach (var (concreteType, impl) in targets)
             {

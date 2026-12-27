@@ -1,7 +1,9 @@
 // Copyright (c) 2026 NetCrane contributors.
 // SPDX-License-Identifier: MIT
 
+using System.Buffers.Binary;
 using System.Reflection;
+using System.Text;
 using NetCrane.Frontend.TypeSystem;
 
 namespace NetCrane.Frontend.Layout;
@@ -298,14 +300,29 @@ public sealed class RuntimeTypeTableBuilder
         header[6] = (uint)bw.BitPosition;
         for (int id = 0; id < capacity; id++) bw.WriteBits((uint)shapeIdxByType[id], shapeIndexBits);
 
-        // Header[7]: assembly runs section (single run mapping all IDs to assembly 1)
+        // Header[7]: assembly runs section (run-length encoded by type ID)
         header[7] = (uint)bw.BitPosition;
         int asmBits = BitsNeeded((uint)(universe.Assemblies.Count + 1));
+        var asmRuns = new List<(int StartId, int AsmIndex)>();
+        int curAsm = universe.CoreLib.Index;
+        asmRuns.Add((0, curAsm));
+        for (int id = 1; id < capacity; id++)
+        {
+            int aIdx = GetAssemblyIndex(universe, ordered[id - 1]);
+            if (aIdx != curAsm)
+            {
+                asmRuns.Add((id, aIdx));
+                curAsm = aIdx;
+            }
+        }
         bw.WriteBits((uint)asmBits, 6);
         bw.WriteBits((uint)universe.EntryAssembly.Index, asmBits);
-        bw.WriteBits(1, idBits + 1); // 1 run
-        bw.WriteBits(0, idBits);     // start id 0
-        bw.WriteBits((uint)universe.EntryAssembly.Index, asmBits);
+        bw.WriteBits((uint)asmRuns.Count, idBits + 1);
+        foreach (var (startId, aIdx) in asmRuns)
+        {
+            bw.WriteBits((uint)startId, idBits);
+            bw.WriteBits((uint)aIdx, asmBits);
+        }
 
         // Header[8]: shapes table
         header[8] = (uint)bw.BitPosition;
@@ -400,7 +417,19 @@ public sealed class RuntimeTypeTableBuilder
             header[19] = 0;
         }
 
-        header[20] = 0; // assembly blob omitted unless needed
+        // Header[20]: byte-aligned assembly display names + embedded manifest resources blob
+        byte[] assemblyBlob = BuildAssemblyBlob(universe);
+        if (assemblyBlob.Length > 0)
+        {
+            int remBits = bw.BitPosition & 31;
+            if (remBits != 0) bw.WriteZeros(32 - remBits);
+            header[20] = (uint)(bw.BitPosition >> 3);
+            bw.WriteBytes(assemblyBlob);
+        }
+        else
+        {
+            header[20] = 0;
+        }
 
         header[0] = 1;
         header[1] = (uint)capacity;
@@ -436,6 +465,113 @@ public sealed class RuntimeTypeTableBuilder
         return new BuiltTypeTable(bytes, capacity, typeIds, ordered);
     }
 
+    private static int GetAssemblyIndex(AssemblyUniverse u, TypeDesc t) => t switch
+    {
+        DefinedTypeDesc dt => dt.Assembly.Index,
+        SzArrayTypeDesc sz => GetAssemblyIndex(u, sz.ElementType),
+        MdArrayTypeDesc md => GetAssemblyIndex(u, md.ElementType),
+        ByRefTypeDesc br => GetAssemblyIndex(u, br.ElementType),
+        PointerTypeDesc pt => GetAssemblyIndex(u, pt.ElementType),
+        _ => u.CoreLib.Index
+    };
+
+    private static byte[] BuildAssemblyBlob(AssemblyUniverse universe)
+    {
+        var assemblies = universe.Assemblies.OrderBy(a => a.Index).ToList();
+        if (assemblies.Count == 0) return Array.Empty<byte>();
+
+        var asmNameBytes = new byte[assemblies.Count][];
+        var asmResRanges = new (uint FirstIdx, uint Count)[assemblies.Count];
+        var allResources = new List<(byte[] NameBytes, byte[] DataBytes)>();
+
+        for (int i = 0; i < assemblies.Count; i++)
+        {
+            var asm = assemblies[i];
+            string displayName;
+            try
+            {
+                displayName = asm.Reader.GetAssemblyDefinition().GetAssemblyName().FullName;
+            }
+            catch
+            {
+                displayName = asm.Name;
+            }
+            asmNameBytes[i] = Encoding.UTF8.GetBytes(displayName);
+
+            uint firstIdx = (uint)allResources.Count;
+            uint count = 0;
+            var corHeader = asm.PeReader.PEHeaders.CorHeader;
+            if (corHeader is not null && corHeader.ResourcesDirectory.Size > 0)
+            {
+                var resSection = asm.PeReader.GetSectionData(corHeader.ResourcesDirectory.RelativeVirtualAddress);
+                foreach (var mrh in asm.Reader.ManifestResources)
+                {
+                    var mr = asm.Reader.GetManifestResource(mrh);
+                    if (!mr.Implementation.IsNil) continue;
+                    string resName = asm.Reader.GetString(mr.Name);
+                    if (resName.StartsWith("ILLink.", StringComparison.Ordinal)) continue;
+                    int offset = checked((int)mr.Offset);
+                    if (offset < 0 || offset + 4 > resSection.Length) continue;
+                    var br = resSection.GetReader(offset, resSection.Length - offset);
+                    int len = br.ReadInt32();
+                    if (len < 0 || len > br.RemainingBytes) continue;
+                    byte[] data = br.ReadBytes(len);
+                    allResources.Add((Encoding.UTF8.GetBytes(resName), data));
+                    count++;
+                }
+            }
+            asmResRanges[i] = (firstIdx, count);
+        }
+
+        int headerBytes = 8;
+        int asmTableBytes = assemblies.Count * 16;
+        int resTableBytes = allResources.Count * 16;
+        long payloadStart = headerBytes + asmTableBytes + resTableBytes;
+
+        long totalPayload = 0;
+        foreach (var nb in asmNameBytes) totalPayload += nb.Length;
+        foreach (var (nb, db) in allResources) totalPayload += nb.Length + db.Length;
+
+        var blob = new byte[checked((int)(payloadStart + totalPayload))];
+        BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(0, 4), (uint)assemblies.Count);
+        BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(4, 4), 3u); // names + resources present
+
+        int cursor = (int)payloadStart;
+        for (int i = 0; i < assemblies.Count; i++)
+        {
+            int entryOff = headerBytes + i * 16;
+            byte[] nb = asmNameBytes[i];
+            int nameOff = cursor;
+            nb.CopyTo(blob, cursor);
+            cursor += nb.Length;
+
+            BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(entryOff + 0, 4), (uint)nameOff);
+            BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(entryOff + 4, 4), (uint)nb.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(entryOff + 8, 4), asmResRanges[i].FirstIdx);
+            BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(entryOff + 12, 4), asmResRanges[i].Count);
+        }
+
+        int resTableStart = headerBytes + asmTableBytes;
+        for (int r = 0; r < allResources.Count; r++)
+        {
+            int entryOff = resTableStart + r * 16;
+            var (nb, db) = allResources[r];
+            int nameOff = cursor;
+            nb.CopyTo(blob, cursor);
+            cursor += nb.Length;
+            int dataOff = cursor;
+            db.CopyTo(blob, cursor);
+            cursor += db.Length;
+
+            BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(entryOff + 0, 4), (uint)nameOff);
+            BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(entryOff + 4, 4), (uint)nb.Length);
+            BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(entryOff + 8, 4), (uint)dataOff);
+            BinaryPrimitives.WriteUInt32LittleEndian(blob.AsSpan(entryOff + 12, 4), (uint)db.Length);
+        }
+
+        return blob;
+    }
+
     private static uint ComputeFlags(AssemblyUniverse u, TypeDesc t)
     {
         uint f = 0;
@@ -452,13 +588,47 @@ public sealed class RuntimeTypeTableBuilder
         if (t is DefinedTypeDesc dt)
         {
             if (dt.IsGenericInstance) f |= FlagGenericType;
+            else f |= 1u << 23; // RuntimeTypeFactsFlags.TypeDefinition
             if (dt.IsNullable) f |= FlagNullable;
             if (!dt.IsValueType && !dt.IsInterface) f |= FlagClass;
             if (dt.IsSealed) f |= FlagSealed;
             if (dt.IsAbstract) f |= FlagAbstract;
             if (u.FindFinalizer(dt) is not null) f |= FlagHasFinalizer;
         }
+        uint tc = (uint)ComputeTypeCode(t);
+        f |= (tc & 0x1fu) << 24;
         return f;
+    }
+
+    private static TypeCode ComputeTypeCode(TypeDesc t)
+    {
+        if (t is DefinedTypeDesc dt)
+        {
+            var prim = dt.IsEnum && dt.EnumUnderlyingType is not null
+                ? dt.EnumUnderlyingType.Primitive
+                : dt.Primitive;
+            switch (prim)
+            {
+                case PrimitiveKind.Boolean: return TypeCode.Boolean;
+                case PrimitiveKind.Char: return TypeCode.Char;
+                case PrimitiveKind.SByte: return TypeCode.SByte;
+                case PrimitiveKind.Byte: return TypeCode.Byte;
+                case PrimitiveKind.Int16: return TypeCode.Int16;
+                case PrimitiveKind.UInt16: return TypeCode.UInt16;
+                case PrimitiveKind.Int32: return TypeCode.Int32;
+                case PrimitiveKind.UInt32: return TypeCode.UInt32;
+                case PrimitiveKind.Int64: return TypeCode.Int64;
+                case PrimitiveKind.UInt64: return TypeCode.UInt64;
+                case PrimitiveKind.Single: return TypeCode.Single;
+                case PrimitiveKind.Double: return TypeCode.Double;
+                case PrimitiveKind.String: return TypeCode.String;
+            }
+            string fullName = dt.FullName;
+            if (fullName == "System.Decimal") return TypeCode.Decimal;
+            if (fullName == "System.DateTime") return TypeCode.DateTime;
+            if (fullName == "System.DBNull") return TypeCode.DBNull;
+        }
+        return TypeCode.Object;
     }
 
     private static int BitsNeeded(uint maxExclusive)
@@ -495,6 +665,16 @@ public sealed class RuntimeTypeTableBuilder
             BitPosition += bitCount;
             int neededBytes = (BitPosition + 7) >> 3;
             while (_bytes.Count < neededBytes) _bytes.Add(0);
+        }
+
+        public void WriteBytes(byte[] data)
+        {
+            if ((BitPosition & 7) != 0)
+                throw new InvalidOperationException("BitWriter.WriteBytes requires byte alignment.");
+            int byteIdx = BitPosition >> 3;
+            while (_bytes.Count < byteIdx) _bytes.Add(0);
+            _bytes.AddRange(data);
+            BitPosition += data.Length * 8;
         }
 
         public byte[] ToByteArray() => _bytes.ToArray();

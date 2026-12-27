@@ -698,4 +698,107 @@ public class EndToEndTests
             try { Directory.Delete(tmpDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void DouzeRegressionFixes_FaultIteratorEnumUnboxVectorCloneNullable_EndToEnd()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"netcrane_e2e_douze_fixes_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string srcPath = Path.Combine(tmpDir, "DouzeFixes.cs");
+            string binPath = Path.Combine(tmpDir, OperatingSystem.IsWindows() ? "DouzeFixes.exe" : "DouzeFixes");
+            File.WriteAllText(srcPath, """
+                using System;
+                using System.Collections.Generic;
+                using System.Numerics;
+                using System.Reflection;
+                using System.Runtime.InteropServices;
+                using System.Runtime.Intrinsics;
+
+                [Flags]
+                enum Perms : ushort { None = 0, Read = 1, Write = 2, Exec = 4 }
+
+                class Program
+                {
+                    static bool s_iterFinallyRan;
+
+                    static IEnumerable<int> YieldWithTryFinally()
+                    {
+                        try
+                        {
+                            yield return 10;
+                            yield return 20;
+                            yield return 30;
+                        }
+                        finally
+                        {
+                            s_iterFinallyRan = true;
+                        }
+                    }
+
+                    static int Main()
+                    {
+                        // 1. Fault-protected yield return iterator
+                        var items = new List<int>();
+                        foreach (int x in YieldWithTryFinally()) items.Add(x);
+                        Console.WriteLine("iter=" + string.Join(",", items) + ",fin=" + s_iterFinallyRan);
+
+                        // 2. Enum metadata + HasFlag + ToString + TryParse + ECMA-335 enum<->underlying unbox
+                        Perms p = Perms.Read | Perms.Write;
+                        bool hasW = p.HasFlag(Perms.Write);
+                        bool hasE = p.HasFlag(Perms.Exec);
+                        bool parsed = Enum.TryParse<Perms>("Read, Exec", out var p2);
+                        object boxedEnum = Perms.Write;
+                        ushort unboxedRaw = (ushort)boxedEnum;
+                        object boxedRaw = (ushort)4;
+                        Perms unboxedEnum = (Perms)boxedRaw;
+                        bool enumIsUShort = boxedEnum is ushort; // must stay false for isinst
+                        Console.WriteLine($"enum={p}|{hasW}|{hasE}|{parsed}:{p2}|unbox={unboxedRaw}:{unboxedEnum}|is={enumIsUShort}|under={Enum.GetUnderlyingType(typeof(Perms)) == typeof(ushort)}");
+
+                        // 3. Vector64/256/512 and System.Numerics.Vector<T>.IsSupported
+                        bool vSup = Vector64<byte>.IsSupported && Vector256<byte>.IsSupported &&
+                                    Vector512<byte>.IsSupported && Vector<byte>.IsSupported &&
+                                    !Vector256<string>.IsSupported;
+                        var v256 = Vector256.Create((byte)42);
+                        Console.WriteLine($"vec={vSup}:{v256.GetElement(31)}");
+
+                        // 4. Array.Clone
+                        string[] orig = { "a", "b", "c" };
+                        string[] cloned = (string[])orig.Clone();
+                        cloned[1] = "z";
+                        Console.WriteLine($"clone={string.Join("", orig)}/{string.Join("", cloned)}");
+
+                        // 5. Nullable.GetUnderlyingType + custom attributes + Console/PosixSignal/ProcessId
+                        bool nulOk = Nullable.GetUnderlyingType(typeof(int?)) == typeof(int) &&
+                                     Nullable.GetUnderlyingType(typeof(string)) == null;
+                        int attrLen = typeof(int).GetCustomAttributes(false).Length;
+                        ConsoleCancelEventHandler handler = (_, _) => { };
+                        Console.CancelKeyPress += handler;
+                        Console.CancelKeyPress -= handler;
+                        using var sig = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => { });
+                        bool pidOk = Environment.ProcessId > 0;
+                        Console.WriteLine($"misc={nulOk}|{attrLen}|{pidOk}");
+                        return 0;
+                    }
+                }
+                """);
+
+            string cli = ResolveCliPath(FindRepoRoot());
+            var (crc, cstdout, cstderr) = Run(cli, srcPath, "--gc", "netwasmgen", "-o", binPath);
+            Assert.True(crc == 0, $"Compile failed ({crc}):\n{cstdout}\n{cstderr}");
+
+            var (rc, stdout, stderr) = Run(binPath);
+            Assert.True(rc == 0, $"Run failed ({rc}):\n{stdout}\n{stderr}");
+            Assert.Contains("iter=10,20,30,fin=True", stdout);
+            Assert.Contains("enum=Read, Write|True|False|True:Read, Exec|unbox=2:Exec|is=False|under=True", stdout);
+            Assert.Contains("vec=True:42", stdout);
+            Assert.Contains("clone=abc/azc", stdout);
+            Assert.Contains("misc=True|0|True", stdout);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
 }

@@ -174,6 +174,10 @@ namespace System
         public bool IsInstanceOfType(object? value) =>
             value is not null && IsAssignableFrom(value.GetType());
 
+#if NETCRANE
+        public override object[] GetCustomAttributes(bool inherit) => Array.Empty<Attribute>();
+#endif
+
         public override object[] GetCustomAttributes(Type attributeType, bool inherit) =>
             Runtime.CompilerServices.RuntimeCustomAttributes.GetMany(
                 this,

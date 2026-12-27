@@ -50,7 +50,11 @@ namespace System.Runtime.InteropServices
         [CLSCompliant(false)]
         public static void Clear(void* ptr, nuint byteCount)
         {
+#if NETCRANE
+            if (byteCount != 0) WebAssembly.NetCraneNative.Memzero(ptr, byteCount);
+#else
             SpanHelpers.ClearWithoutReferences(ref *(byte*)ptr, byteCount);
+#endif
         }
 
         /// <summary>
@@ -63,7 +67,11 @@ namespace System.Runtime.InteropServices
         [CLSCompliant(false)]
         public static void Copy(void* source, void* destination, nuint byteCount)
         {
+#if NETCRANE
+            if (byteCount != 0) WebAssembly.NetCraneNative.Memmove(destination, source, byteCount);
+#else
             SpanHelpers.Memmove(ref *(byte*)destination, ref *(byte*)source, byteCount);
+#endif
         }
 
         /// <summary>
@@ -76,7 +84,11 @@ namespace System.Runtime.InteropServices
         [CLSCompliant(false)]
         public static void Fill(void* ptr, nuint byteCount, byte value)
         {
+#if NETCRANE
+            if (byteCount != 0) WebAssembly.NetCraneNative.Memset(ptr, value, byteCount);
+#else
             SpanHelpers.Fill(ref *(byte*)ptr, byteCount, value);
+#endif
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

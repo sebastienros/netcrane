@@ -117,8 +117,12 @@ namespace System
         public static string UserDomainName => throw new PlatformNotSupportedException(
             "Environment.UserDomainName is not available on NetWasm: the guest has no host user.");
 
+#if NETCRANE
+        public static int ProcessId => Runtime.InteropServices.WebAssembly.NetCraneNative.GetPid();
+#else
         public static int ProcessId => throw new PlatformNotSupportedException(
             "Environment.ProcessId is not available on NetWasm: the guest has no host process.");
+#endif
 
         // Upstream's on Unix, browser and WASI (Environment.UnixOrBrowser.cs): a 32-bit process has no 64-bit host.
         public static bool Is64BitOperatingSystem => Is64BitProcess;

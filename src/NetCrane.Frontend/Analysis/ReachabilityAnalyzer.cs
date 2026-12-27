@@ -71,6 +71,52 @@ public sealed class ReachabilityAnalyzer
     private readonly Queue<TypeDesc> _allocatedWorklist = new();
     private readonly Queue<MethodDesc> _virtualWorklist = new();
 
+    private readonly Dictionary<TypeDesc, List<MethodDesc>> _vcallsByDeclType = new();
+    private readonly Dictionary<TypeDesc, List<TypeDesc>> _allocBySuper = new();
+    private readonly List<TypeDesc> _allocatedArrays = new();
+    private readonly List<MethodDesc> _arrayEligibleVcalls = new();
+
+    private const int MaxGenericDepth = 10;
+
+    private static int GetGenericDepth(TypeDesc t)
+    {
+        if (t is DefinedTypeDesc d)
+        {
+            if (d.TypeArgs.Length == 0) return 0;
+            int max = 0;
+            for (int i = 0; i < d.TypeArgs.Length; i++)
+            {
+                int cd = GetGenericDepth(d.TypeArgs[i]);
+                if (cd > max) max = cd;
+            }
+            return 1 + max;
+        }
+        if (t is SzArrayTypeDesc sz) return 1 + GetGenericDepth(sz.ElementType);
+        if (t is MdArrayTypeDesc md) return 1 + GetGenericDepth(md.ElementType);
+        if (t is ByRefTypeDesc br) return GetGenericDepth(br.ElementType);
+        if (t is PointerTypeDesc pt) return GetGenericDepth(pt.ElementType);
+        return 0;
+    }
+
+    private bool IsArrayEligibleVCall(MethodDesc vcall)
+    {
+        var decl = vcall.DeclaringType;
+        if (decl == _u.ObjectType || decl == _u.ArrayType || decl is SzArrayTypeDesc or MdArrayTypeDesc)
+            return true;
+        if (decl is DefinedTypeDesc dt && dt.IsInterface)
+        {
+            if (_u.GetAllInterfaces(_u.ArrayType).Contains(dt)) return true;
+            if (dt.TypeArgs.Length == 1 && dt.BaseFullName is
+                "System.Collections.Generic.IEnumerable`1"
+                or "System.Collections.Generic.ICollection`1"
+                or "System.Collections.Generic.IList`1"
+                or "System.Collections.Generic.IReadOnlyCollection`1"
+                or "System.Collections.Generic.IReadOnlyList`1")
+                return true;
+        }
+        return false;
+    }
+
     public ReachabilityAnalyzer(AssemblyUniverse universe)
         : this(universe, new TargetLayoutEngine(universe), GcKind.NetWasm) { }
 
@@ -125,34 +171,75 @@ public sealed class ReachabilityAnalyzer
                         _finalizers[dt] = fin;
                         MarkMethodReachable(fin);
                     }
+                    // Index dt under all its base classes and implemented interfaces
+                    for (var cur = dt; cur is not null; cur = _u.GetBaseType(cur))
+                    {
+                        if (!_allocBySuper.TryGetValue(cur, out var list))
+                            _allocBySuper[cur] = list = new();
+                        list.Add(dt);
+                        if (_vcallsByDeclType.TryGetValue(cur, out var vcs))
+                        {
+                            for (int i = 0; i < vcs.Count; i++)
+                                ResolveAndMarkVirtualDispatch(dt, vcs[i]);
+                        }
+                    }
+                    foreach (var iface in _u.GetAllInterfaces(dt))
+                    {
+                        if (!_allocBySuper.TryGetValue(iface, out var list))
+                            _allocBySuper[iface] = list = new();
+                        list.Add(dt);
+                        if (_vcallsByDeclType.TryGetValue(iface, out var vcs))
+                        {
+                            for (int i = 0; i < vcs.Count; i++)
+                                ResolveAndMarkVirtualDispatch(dt, vcs[i]);
+                        }
+                    }
                 }
-                foreach (var vcall in _virtualCallTargets)
+                else if (allocType is SzArrayTypeDesc or MdArrayTypeDesc)
                 {
-                    ResolveAndMarkVirtualDispatch(allocType, vcall);
+                    _allocatedArrays.Add(allocType);
+                    for (int i = 0; i < _arrayEligibleVcalls.Count; i++)
+                        ResolveAndMarkVirtualDispatch(allocType, _arrayEligibleVcalls[i]);
                 }
             }
 
             while (_virtualWorklist.Count > 0)
             {
                 var vcall = _virtualWorklist.Dequeue();
-                foreach (var allocType in _allocatedTypes.ToArray())
+                if (_allocBySuper.TryGetValue(vcall.DeclaringType, out var candidates))
                 {
-                    ResolveAndMarkVirtualDispatch(allocType, vcall);
+                    for (int i = 0; i < candidates.Count; i++)
+                        ResolveAndMarkVirtualDispatch(candidates[i], vcall);
+                }
+                if (IsArrayEligibleVCall(vcall))
+                {
+                    for (int i = 0; i < _allocatedArrays.Count; i++)
+                        ResolveAndMarkVirtualDispatch(_allocatedArrays[i], vcall);
                 }
             }
         }
 
-        // Build final dispatch map for all virtual/interface call sites
+        // Build final dispatch map for all virtual/interface call sites using indexed candidates
         var dispatchMap = new Dictionary<MethodDesc, List<(TypeDesc, MethodDesc)>>();
         foreach (var vcall in _virtualCallTargets)
         {
             var targets = new List<(TypeDesc, MethodDesc)>();
-            foreach (var allocType in _allocatedTypes)
+            if (_allocBySuper.TryGetValue(vcall.DeclaringType, out var candidates))
             {
-                var impl = ResolveDispatchTarget(allocType, vcall);
-                if (impl is not null)
+                for (int i = 0; i < candidates.Count; i++)
                 {
-                    targets.Add((allocType, impl));
+                    var allocType = candidates[i];
+                    var impl = ResolveDispatchTarget(allocType, vcall);
+                    if (impl is not null) targets.Add((allocType, impl));
+                }
+            }
+            if (IsArrayEligibleVCall(vcall))
+            {
+                for (int i = 0; i < _allocatedArrays.Count; i++)
+                {
+                    var allocType = _allocatedArrays[i];
+                    var impl = ResolveDispatchTarget(allocType, vcall);
+                    if (impl is not null) targets.Add((allocType, impl));
                 }
             }
             dispatchMap[vcall] = targets;
@@ -304,6 +391,8 @@ public sealed class ReachabilityAnalyzer
     {
         if (m.DeclaringType.ContainsGenericParameters || m.MethodTypeArgs.Any(t => t.ContainsGenericParameters))
             return;
+        if (GetGenericDepth(m.DeclaringType) > MaxGenericDepth || m.MethodTypeArgs.Any(t => GetGenericDepth(t) > MaxGenericDepth))
+            return;
         if (!_reachableMethods.Add(m)) return;
 
         string declName = m.DeclaringType is DefinedTypeDesc mdt ? mdt.BaseFullName : m.DeclaringType.FullName;
@@ -320,7 +409,7 @@ public sealed class ReachabilityAnalyzer
                 if (_userHasCatchHandler) _needsStackTraces = true;
             }
         }
-        if (!_isMultithreaded && declName == "System.Threading.Thread" && m.Name is "Start" or "StartCore")
+        if (!_isMultithreaded && declName == "System.Threading.Thread" && m.Name is "Start" or "StartCore" or "UnsafeStart")
         {
             _isMultithreaded = true;
             if (m.DeclaringType is DefinedTypeDesc threadType)
@@ -347,11 +436,18 @@ public sealed class ReachabilityAnalyzer
     {
         if (m.DeclaringType.ContainsGenericParameters || m.MethodTypeArgs.Any(t => t.ContainsGenericParameters))
             return;
+        if (GetGenericDepth(m.DeclaringType) > MaxGenericDepth || m.MethodTypeArgs.Any(t => GetGenericDepth(t) > MaxGenericDepth))
+            return;
         MarkTypeReachable(m.DeclaringType);
         MarkTypeReachable(m.ReturnType);
         foreach (var p in m.ParamTypes) MarkTypeReachable(p);
         if (_virtualCallTargets.Add(m))
         {
+            if (!_vcallsByDeclType.TryGetValue(m.DeclaringType, out var list))
+                _vcallsByDeclType[m.DeclaringType] = list = new();
+            list.Add(m);
+            if (IsArrayEligibleVCall(m))
+                _arrayEligibleVcalls.Add(m);
             _virtualWorklist.Enqueue(m);
         }
         // Also mark the declaration itself if non-abstract (fallback / direct base)
@@ -373,6 +469,15 @@ public sealed class ReachabilityAnalyzer
     private MethodDesc? ResolveDispatchTarget(TypeDesc allocType, MethodDesc vcall)
     {
         if (!_u.IsAssignableTo(allocType, vcall.DeclaringType)) return null;
+
+        // Avoid O(N^3) static AOT transitive closure explosion from System.Linq Iterator<TSource>.Select<TResult>
+        // selector-fusion overrides (CombineSelectors<A,B,C>): the non-abstract base Iterator<TSource>.Select<TResult>
+        // wraps `this` in IEnumerableSelectIterator<TSource, TResult> with identical semantics.
+        if (vcall.Name == "Select" && vcall.MethodTypeArgs.Length == 1 && !vcall.IsAbstract &&
+            vcall.DeclaringType is DefinedTypeDesc vdt && vdt.BaseFullName == "System.Linq.Enumerable+Iterator`1")
+        {
+            return vcall;
+        }
 
         if (allocType is DefinedTypeDesc dt)
         {
@@ -527,6 +632,14 @@ public sealed class ReachabilityAnalyzer
                             _stringLiterals.Add(constStr);
                             break;
                         }
+                        if (!target.HasThis && target.Name == "GetExecutingAssembly" &&
+                            target.DeclaringType.FullName == "System.Reflection.Assembly" && target.ParamTypes.Length == 0 &&
+                            _u.TryResolveCoreType("System.Reflection.RuntimeAssembly") is { } rtAsm &&
+                            _u.GetDeclaredMethods(rtAsm).FirstOrDefault(m => m.Name == "FromIndex" && m.ParamTypes.Length == 1) is { } fromIdx)
+                        {
+                            MarkMethodReachable(fromIdx);
+                            break;
+                        }
                     }
                     CheckExplicitStackTraceCall(callerDeclName, target);
                     if (constrainedType is not null && !target.HasThis && constrainedType is DefinedTypeDesc scdt)
@@ -553,6 +666,14 @@ public sealed class ReachabilityAnalyzer
                         if (CompileTimeConstants.TryEvalConstantStringCall(_u, _layout, _gc, target, out string constStr))
                         {
                             _stringLiterals.Add(constStr);
+                            break;
+                        }
+                        if (!target.HasThis && target.Name == "GetExecutingAssembly" &&
+                            target.DeclaringType.FullName == "System.Reflection.Assembly" && target.ParamTypes.Length == 0 &&
+                            _u.TryResolveCoreType("System.Reflection.RuntimeAssembly") is { } rtAsm &&
+                            _u.GetDeclaredMethods(rtAsm).FirstOrDefault(m => m.Name == "FromIndex" && m.ParamTypes.Length == 1) is { } fromIdx)
+                        {
+                            MarkMethodReachable(fromIdx);
                             break;
                         }
                     }
@@ -1005,7 +1126,7 @@ public sealed class ReachabilityAnalyzer
             return true;
         if (decl == "System.Type" && method.Name is "GetTypeFromHandle" or "GetTypeFromSemanticId" or "get_Name" or "get_FullName")
             return true;
-        if (decl == "System.Array" && method.Name is "get_Length" or "get_NativeLength" or "get_Rank" or "GetLength" or "GetLowerBound" or "InternalClone")
+        if (decl == "System.Array" && method.Name is "get_Length" or "get_NativeLength" or "get_Rank" or "GetLength" or "GetLowerBound" or "InternalClone" or "InternalGetValue" or "InternalSetValue" or "InternalElementType")
             return true;
         if (decl == "System.IntPtr" && method.Name == "get_Size")
             return true;
@@ -1055,6 +1176,9 @@ public sealed class ReachabilityAnalyzer
         if (decl is "System.Runtime.Intrinsics.Vector64"
                 or "System.Runtime.Intrinsics.Vector256" or "System.Runtime.Intrinsics.Vector512"
                 or "System.Numerics.Vector" && method.Name == "get_IsHardwareAccelerated")
+            return true;
+        if (decl == "System.Runtime.Serialization.SerializationGuard" &&
+            method.Name.Contains("ThrowIfDeserializationInProgress", StringComparison.Ordinal))
             return true;
         return false;
     }

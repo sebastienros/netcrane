@@ -401,6 +401,313 @@ namespace System
             Convert.DefaultToType(this, conversionType, provider);
 
         [MethodImpl(MethodImplOptions.InternalCall)]
+        private static extern nint InternalGetMetadata<TEnum>() where TEnum : struct;
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        private static extern nint InternalGetMetadata(Type enumType);
+
+#if NETCRANE
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        private static extern object InternalBoxEnum(Type enumType, ulong raw);
+
+        private sealed class RawData { public byte Data; }
+
+        private static ulong ReadBoxedRaw(Enum value, int typeCode)
+        {
+            ref byte data = ref Unsafe.As<RawData>(value).Data;
+            return typeCode switch
+            {
+                1 or 2 => data,
+                3 or 4 or 9 => Unsafe.As<byte, ushort>(ref data),
+                5 or 6 => Unsafe.As<byte, uint>(ref data),
+                7 or 8 => Unsafe.As<byte, ulong>(ref data),
+                _ => throw new InvalidOperationException("Unknown enum underlying type."),
+            };
+        }
+
+        private static bool InternalEquals(Enum value, object? other)
+        {
+            if (other is null) return false;
+            Type t = value.GetType();
+            if (t != other.GetType()) return false;
+            int tc = new EnumMetadataView(InternalGetMetadata(t)).UnderlyingTypeCode;
+            return ReadBoxedRaw(value, tc) == ReadBoxedRaw((Enum)other, tc);
+        }
+
+        private static int InternalGetHashCode(Enum value)
+        {
+            int tc = new EnumMetadataView(InternalGetMetadata(value.GetType())).UnderlyingTypeCode;
+            ulong raw = ReadBoxedRaw(value, tc);
+            return tc switch
+            {
+                1 => unchecked((sbyte)raw).GetHashCode(),
+                2 => ((byte)raw).GetHashCode(),
+                3 => unchecked((short)raw).GetHashCode(),
+                4 => ((ushort)raw).GetHashCode(),
+                5 => unchecked((int)raw).GetHashCode(),
+                6 => ((uint)raw).GetHashCode(),
+                7 => unchecked((long)raw).GetHashCode(),
+                8 => raw.GetHashCode(),
+                9 => ((char)raw).GetHashCode(),
+                _ => unchecked((int)raw),
+            };
+        }
+
+        private static int InternalCompareTo(Enum value, object? other)
+        {
+            if (other is null) return 1;
+            Type t = value.GetType();
+            if (t != other.GetType())
+                throw new ArgumentException("Object must be the same type as the enum.");
+            int tc = new EnumMetadataView(InternalGetMetadata(t)).UnderlyingTypeCode;
+            ulong a = ReadBoxedRaw(value, tc);
+            ulong b = ReadBoxedRaw((Enum)other, tc);
+            return tc switch
+            {
+                1 => unchecked((sbyte)a).CompareTo(unchecked((sbyte)b)),
+                2 => ((byte)a).CompareTo((byte)b),
+                3 => unchecked((short)a).CompareTo(unchecked((short)b)),
+                4 or 9 => ((ushort)a).CompareTo((ushort)b),
+                5 => unchecked((int)a).CompareTo(unchecked((int)b)),
+                6 => ((uint)a).CompareTo((uint)b),
+                7 => unchecked((long)a).CompareTo(unchecked((long)b)),
+                _ => a.CompareTo(b),
+            };
+        }
+
+        private static TypeCode InternalGetTypeCode(Enum value)
+        {
+            int tc = new EnumMetadataView(InternalGetMetadata(value.GetType())).UnderlyingTypeCode;
+            return tc switch
+            {
+                1 => TypeCode.SByte,
+                2 => TypeCode.Byte,
+                3 => TypeCode.Int16,
+                4 => TypeCode.UInt16,
+                5 => TypeCode.Int32,
+                6 => TypeCode.UInt32,
+                7 => TypeCode.Int64,
+                8 => TypeCode.UInt64,
+                9 => TypeCode.Char,
+                _ => TypeCode.Int32,
+            };
+        }
+
+        private static bool InternalHasFlag(Enum value, Enum flag)
+        {
+            Type t = value.GetType();
+            if (t != flag.GetType())
+                throw new ArgumentException("Enum and flag must have the same type.");
+            int tc = new EnumMetadataView(InternalGetMetadata(t)).UnderlyingTypeCode;
+            ulong v = ReadBoxedRaw(value, tc);
+            ulong f = ReadBoxedRaw(flag, tc);
+            return (v & f) == f;
+        }
+
+        private static string InternalToString(Enum value, string? format, IFormatProvider? provider)
+        {
+            nint meta = InternalGetMetadata(value.GetType());
+            int tc = new EnumMetadataView(meta).UnderlyingTypeCode;
+            return EnumAlgorithms.Format(meta, ReadBoxedRaw(value, tc), format);
+        }
+
+        private static string InternalFormat(Type enumType, object value, string format)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            ArgumentNullException.ThrowIfNull(format);
+            nint meta = InternalGetMetadata(enumType);
+            var view = new EnumMetadataView(meta);
+            ulong raw = value is Enum e ? ReadBoxedRaw(e, view.UnderlyingTypeCode) : ToUInt64(value, Type.GetTypeCode(value.GetType()));
+            return EnumAlgorithms.Format(meta, raw, format);
+        }
+
+        private static string? InternalGetName(Type enumType, object value) => GetName(enumType, value);
+
+        private static string? InternalGetName<TEnum>(TEnum value) where TEnum : struct, Enum
+        {
+            nint meta = InternalGetMetadata<TEnum>();
+            var view = new EnumMetadataView(meta);
+            return EnumAlgorithms.GetName(meta, GetRawValue(ref value, view.UnderlyingTypeCode));
+        }
+
+        private static string[] InternalGetNames(Type enumType) =>
+            new EnumMetadataView(InternalGetMetadata(enumType)).Names.ToArray();
+
+        private static string[] InternalGetNames<TEnum>() where TEnum : struct, Enum =>
+            new EnumMetadataView(InternalGetMetadata<TEnum>()).Names.ToArray();
+
+        private static Type InternalGetUnderlyingType(Type enumType)
+        {
+            int tc = new EnumMetadataView(InternalGetMetadata(enumType)).UnderlyingTypeCode;
+            return tc switch
+            {
+                1 => typeof(sbyte),
+                2 => typeof(byte),
+                3 => typeof(short),
+                4 => typeof(ushort),
+                5 => typeof(int),
+                6 => typeof(uint),
+                7 => typeof(long),
+                8 => typeof(ulong),
+                9 => typeof(char),
+                _ => typeof(int),
+            };
+        }
+
+        private static Array CreateUnderlyingArray(int typeCode, ReadOnlySpan<ulong> vals)
+        {
+            switch (typeCode)
+            {
+                case 1: { var a = new sbyte[vals.Length]; for (int i = 0; i < vals.Length; i++) a[i] = unchecked((sbyte)vals[i]); return a; }
+                case 2: { var a = new byte[vals.Length]; for (int i = 0; i < vals.Length; i++) a[i] = (byte)vals[i]; return a; }
+                case 3: { var a = new short[vals.Length]; for (int i = 0; i < vals.Length; i++) a[i] = unchecked((short)vals[i]); return a; }
+                case 4: { var a = new ushort[vals.Length]; for (int i = 0; i < vals.Length; i++) a[i] = (ushort)vals[i]; return a; }
+                case 5: { var a = new int[vals.Length]; for (int i = 0; i < vals.Length; i++) a[i] = unchecked((int)vals[i]); return a; }
+                case 6: { var a = new uint[vals.Length]; for (int i = 0; i < vals.Length; i++) a[i] = (uint)vals[i]; return a; }
+                case 7: { var a = new long[vals.Length]; for (int i = 0; i < vals.Length; i++) a[i] = unchecked((long)vals[i]); return a; }
+                case 8: { var a = new ulong[vals.Length]; for (int i = 0; i < vals.Length; i++) a[i] = vals[i]; return a; }
+                case 9: { var a = new char[vals.Length]; for (int i = 0; i < vals.Length; i++) a[i] = (char)vals[i]; return a; }
+                default: throw new InvalidOperationException("Unknown enum underlying type.");
+            }
+        }
+
+        private static Array InternalGetValues(Type enumType, bool underlyingType)
+        {
+            var view = new EnumMetadataView(InternalGetMetadata(enumType));
+            var vals = view.Values;
+            if (underlyingType)
+                return CreateUnderlyingArray(view.UnderlyingTypeCode, vals);
+            var arr = Array.CreateInstance(enumType, vals.Length);
+            for (int i = 0; i < vals.Length; i++)
+                arr.SetValue(InternalBoxEnum(enumType, vals[i]), i);
+            return arr;
+        }
+
+        private static Array InternalGetValuesAsUnderlyingType<TEnum>() where TEnum : struct, Enum
+        {
+            var view = new EnumMetadataView(InternalGetMetadata<TEnum>());
+            return CreateUnderlyingArray(view.UnderlyingTypeCode, view.Values);
+        }
+
+        private static TEnum[] InternalGetValues<TEnum>() where TEnum : struct, Enum
+        {
+            var vals = new EnumMetadataView(InternalGetMetadata<TEnum>()).Values;
+            var result = new TEnum[vals.Length];
+            for (int i = 0; i < vals.Length; i++)
+            {
+                ulong raw = vals[i];
+                result[i] = Unsafe.As<ulong, TEnum>(ref raw);
+            }
+            return result;
+        }
+
+        private static bool InternalIsDefined(Type enumType, object value)
+        {
+            var view = new EnumMetadataView(InternalGetMetadata(enumType));
+            ulong raw = value is Enum e
+                ? ReadBoxedRaw(e, view.UnderlyingTypeCode)
+                : ToUInt64(value, Type.GetTypeCode(value.GetType()));
+            var vals = view.Values;
+            for (int i = 0; i < vals.Length; i++)
+                if (vals[i] == raw) return true;
+            return false;
+        }
+
+        private static bool InternalIsDefined<TEnum>(TEnum value) where TEnum : struct, Enum
+        {
+            var view = new EnumMetadataView(InternalGetMetadata<TEnum>());
+            ulong raw = GetRawValue(ref value, view.UnderlyingTypeCode);
+            var vals = view.Values;
+            for (int i = 0; i < vals.Length; i++)
+                if (vals[i] == raw) return true;
+            return false;
+        }
+
+        private static object InternalToObject(Type enumType, object value)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            ulong raw = value is Enum e
+                ? ReadBoxedRaw(e, new EnumMetadataView(InternalGetMetadata(e.GetType())).UnderlyingTypeCode)
+                : ToUInt64(value, Type.GetTypeCode(value.GetType()));
+            return InternalBoxEnum(enumType, raw);
+        }
+
+        private static bool InternalToBoolean(Enum value) => ReadBoxedRaw(value, new EnumMetadataView(InternalGetMetadata(value.GetType())).UnderlyingTypeCode) != 0;
+        private static char InternalToChar(Enum value) => Convert.ToChar(InternalToInt64(value));
+        private static sbyte InternalToSByte(Enum value) => Convert.ToSByte(InternalToInt64(value));
+        private static byte InternalToByte(Enum value) => Convert.ToByte(InternalToUInt64(value));
+        private static short InternalToInt16(Enum value) => Convert.ToInt16(InternalToInt64(value));
+        private static ushort InternalToUInt16(Enum value) => Convert.ToUInt16(InternalToUInt64(value));
+        private static int InternalToInt32(Enum value)
+        {
+            int tc = new EnumMetadataView(InternalGetMetadata(value.GetType())).UnderlyingTypeCode;
+            ulong raw = ReadBoxedRaw(value, tc);
+            return tc switch
+            {
+                1 => unchecked((sbyte)raw),
+                2 => (byte)raw,
+                3 => unchecked((short)raw),
+                4 or 9 => (ushort)raw,
+                5 => unchecked((int)raw),
+                6 => checked((int)(uint)raw),
+                7 => checked((int)unchecked((long)raw)),
+                _ => checked((int)raw),
+            };
+        }
+        private static uint InternalToUInt32(Enum value)
+        {
+            int tc = new EnumMetadataView(InternalGetMetadata(value.GetType())).UnderlyingTypeCode;
+            ulong raw = ReadBoxedRaw(value, tc);
+            return tc switch
+            {
+                1 => checked((uint)unchecked((sbyte)raw)),
+                2 => (byte)raw,
+                3 => checked((uint)unchecked((short)raw)),
+                4 or 9 => (ushort)raw,
+                5 => checked((uint)unchecked((int)raw)),
+                6 => (uint)raw,
+                7 => checked((uint)unchecked((long)raw)),
+                _ => checked((uint)raw),
+            };
+        }
+        private static long InternalToInt64(Enum value)
+        {
+            int tc = new EnumMetadataView(InternalGetMetadata(value.GetType())).UnderlyingTypeCode;
+            ulong raw = ReadBoxedRaw(value, tc);
+            return tc switch
+            {
+                1 => unchecked((sbyte)raw),
+                2 => (byte)raw,
+                3 => unchecked((short)raw),
+                4 or 9 => (ushort)raw,
+                5 => unchecked((int)raw),
+                6 => (uint)raw,
+                7 => unchecked((long)raw),
+                _ => checked((long)raw),
+            };
+        }
+        private static ulong InternalToUInt64(Enum value)
+        {
+            int tc = new EnumMetadataView(InternalGetMetadata(value.GetType())).UnderlyingTypeCode;
+            ulong raw = ReadBoxedRaw(value, tc);
+            return tc switch
+            {
+                1 => checked((ulong)unchecked((sbyte)raw)),
+                2 => (byte)raw,
+                3 => checked((ulong)unchecked((short)raw)),
+                4 or 9 => (ushort)raw,
+                5 => checked((ulong)unchecked((int)raw)),
+                6 => (uint)raw,
+                7 => checked((ulong)unchecked((long)raw)),
+                _ => raw,
+            };
+        }
+        private static float InternalToSingle(Enum value) => Convert.ToSingle(InternalToInt64(value));
+        private static double InternalToDouble(Enum value) => Convert.ToDouble(InternalToInt64(value));
+        private static decimal InternalToDecimal(Enum value) => Convert.ToDecimal(InternalToInt64(value));
+        private static DateTime InternalToDateTime(Enum value) => throw new InvalidCastException();
+#else
+        [MethodImpl(MethodImplOptions.InternalCall)]
         private static extern bool InternalEquals(Enum value, object? other);
 
         [MethodImpl(MethodImplOptions.InternalCall)]
@@ -456,12 +763,6 @@ namespace System
             where TEnum : struct, Enum;
 
         [MethodImpl(MethodImplOptions.InternalCall)]
-        private static extern nint InternalGetMetadata<TEnum>() where TEnum : struct;
-
-        [MethodImpl(MethodImplOptions.InternalCall)]
-        private static extern nint InternalGetMetadata(Type enumType);
-
-        [MethodImpl(MethodImplOptions.InternalCall)]
         private static extern object InternalToObject(Type enumType, object value);
 
         [MethodImpl(MethodImplOptions.InternalCall)]
@@ -505,6 +806,7 @@ namespace System
 
         [MethodImpl(MethodImplOptions.InternalCall)]
         private static extern DateTime InternalToDateTime(Enum value);
+#endif
     }
 
     public struct Void

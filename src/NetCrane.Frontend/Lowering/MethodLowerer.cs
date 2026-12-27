@@ -102,6 +102,7 @@ public sealed partial class MethodLowerer
         public uint EhNodeSlot { get; set; }
         public NcirBlock BodyEntryBlock { get; set; } = null!;
         public NcirBlock DispatchBlock { get; set; } = null!;
+        public bool HasFinally => Clauses.Any(c => c.Kind == ExceptionRegionKind.Finally);
         public bool HasFinallyOrFault => Clauses.Any(c => c.Kind is ExceptionRegionKind.Finally or ExceptionRegionKind.Fault);
         public ExceptionRegion? FinallyClause => Clauses.FirstOrDefault(c => c.Kind is ExceptionRegionKind.Finally or ExceptionRegionKind.Fault);
         // For finally resumption: 0 = normal leave, 1 = exceptional unwind
@@ -164,7 +165,7 @@ public sealed partial class MethodLowerer
 
         var body = method.Assembly.PeReader.GetMethodBody(rva);
         _insts = _u.GetDecodedIl(method.Assembly, method.Handle, rva);
-        _trimInfo = _canonGroup is null ? ctx.World.MethodTrimInfos.GetValueOrDefault(method) : null;
+        _trimInfo = ctx.World.MethodTrimInfos.GetValueOrDefault(method);
         if (_trimInfo is not null && body.ExceptionRegions.Length > 0)
         {
             var ehBuilder = ImmutableArray.CreateBuilder<ExceptionRegion>();
@@ -633,7 +634,7 @@ public sealed partial class MethodLowerer
                         // Record leave targets for any finally blocks exited by this leave
                         foreach (var tg in GetExitedTryGroups(ins.Offset, t))
                         {
-                            if (tg.HasFinallyOrFault && !tg.FinallyLeaveTargets.Contains(t))
+                            if (tg.HasFinally && !tg.FinallyLeaveTargets.Contains(t))
                                 tg.FinallyLeaveTargets.Add(t);
                         }
                     }
@@ -1225,7 +1226,7 @@ public sealed partial class MethodLowerer
             if (!seenCompleted) continue;
 
             _fn.Call("netcrane_eh_pop", false, _fn.StackAddr(outer.EhNodeSlot));
-            if (outer.HasFinallyOrFault)
+            if (outer.HasFinally)
             {
                 int targetIdx = outer.FinallyLeaveTargets.IndexOf(targetOffset);
                 if (targetIdx < 0) { outer.FinallyLeaveTargets.Add(targetOffset); targetIdx = outer.FinallyLeaveTargets.Count - 1; }
@@ -1991,7 +1992,7 @@ public sealed partial class MethodLowerer
                 foreach (var tg in exited)
                 {
                     _fn.Call("netcrane_eh_pop", false, _fn.StackAddr(tg.EhNodeSlot));
-                    if (tg.HasFinallyOrFault)
+                    if (tg.HasFinally)
                     {
                         int targetIdx = tg.FinallyLeaveTargets.IndexOf(target);
                         if (targetIdx < 0) { tg.FinallyLeaveTargets.Add(target); targetIdx = tg.FinallyLeaveTargets.Count - 1; }
@@ -2013,6 +2014,12 @@ public sealed partial class MethodLowerer
                 if (tg is null)
                 {
                     _fn.Trap(35);
+                    break;
+                }
+                if (tg.FinallyClause!.Value.Kind == ExceptionRegionKind.Fault)
+                {
+                    _fn.Call("netcrane_rethrow_unwind", false);
+                    _fn.Trap(36);
                     break;
                 }
                 var bUnwind = _fn.CreateBlock();
@@ -2661,7 +2668,7 @@ public sealed partial class MethodLowerer
                 var obj = Pop(stack);
                 var vt = _u.ResolveTypeEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
                 EmitNullCheck(obj.Val, stack);
-                EmitCastCheck(obj.Val, vt, throwOnFail: true, stack);
+                EmitUnboxCheck(obj.Val, vt, stack);
                 int payloadOff = _ctx.Layout.GetLayout(vt).BoxedPayloadOffset;
                 stack.Add(new(_fn.BinOp("i_add", obj.Val, _fn.Icon(NcirType.Ptr, payloadOff)), _u.MakeByRef(vt)));
                 break;
@@ -2696,7 +2703,7 @@ public sealed partial class MethodLowerer
                     _fn.Jump(bDone);
 
                     _fn.SwitchToBlock(bNotNull);
-                    EmitCastCheck(obj.Val, innerTy, throwOnFail: true, stack);
+                    EmitUnboxCheck(obj.Val, innerTy, stack);
                     _fn.Store8(_fn.Icon(NcirType.I32, 1), dst, hasValOff);
                     var il = _ctx.Layout.GetLayout(innerTy);
                     uint srcPayload = _fn.BinOp("i_add", obj.Val, _fn.Icon(NcirType.Ptr, il.BoxedPayloadOffset));
@@ -2710,7 +2717,7 @@ public sealed partial class MethodLowerer
                 else
                 {
                     EmitNullCheck(obj.Val, stack);
-                    EmitCastCheck(obj.Val, t, throwOnFail: true, stack);
+                    EmitUnboxCheck(obj.Val, t, stack);
                     var vl = _ctx.Layout.GetLayout(t);
                     uint payload = _fn.BinOp("i_add", obj.Val, _fn.Icon(NcirType.Ptr, vl.BoxedPayloadOffset));
                     if (t.IsStruct)
@@ -3024,15 +3031,29 @@ public sealed partial class MethodLowerer
                     constrainedType = null;
                 }
 
-                // Run .cctor guard BEFORE popping args so all live stack args stay rooted & relocated!
-                bool skipStaticCctor = !target.HasThis && constrainedType is null && InlineIntrinsics.CanInlineDirect(_ctx, target);
-                if (!skipStaticCctor && !target.HasThis && target.DeclaringType is DefinedTypeDesc tdt)
+                StackItem[] rawArgs;
+                if (constrainedType is null && !target.HasThis && target.Name == "GetExecutingAssembly" &&
+                    target.DeclaringType.FullName == "System.Reflection.Assembly" && target.ParamTypes.Length == 0 &&
+                    _u.TryResolveCoreType("System.Reflection.RuntimeAssembly") is { } rtAsm &&
+                    _u.GetDeclaredMethods(rtAsm).FirstOrDefault(m => m.Name == "FromIndex" && m.ParamTypes.Length == 1) is { } fromIdx)
                 {
-                    EmitCctorGuardIfNeeded(tdt, stack);
+                    target = fromIdx;
+                    isVirtual = false;
+                    EmitCctorGuardIfNeeded(rtAsm, stack);
+                    rawArgs = new[] { new StackItem(_fn.Icon(NcirType.I32, _method.Assembly.Index), _u.Int32Type, ConstInt: _method.Assembly.Index) };
                 }
+                else
+                {
+                    // Run .cctor guard BEFORE popping args so all live stack args stay rooted & relocated!
+                    bool skipStaticCctor = !target.HasThis && constrainedType is null && InlineIntrinsics.CanInlineDirect(_ctx, target);
+                    if (!skipStaticCctor && !target.HasThis && target.DeclaringType is DefinedTypeDesc tdt)
+                    {
+                        EmitCctorGuardIfNeeded(tdt, stack);
+                    }
 
-                var rawArgs = new StackItem[target.ParamTypes.Length];
-                for (int i = rawArgs.Length - 1; i >= 0; i--) rawArgs[i] = Pop(stack);
+                    rawArgs = new StackItem[target.ParamTypes.Length];
+                    for (int i = rawArgs.Length - 1; i >= 0; i--) rawArgs[i] = Pop(stack);
+                }
                 StackItem? thisItem = target.HasThis ? Pop(stack) : null;
                 uint? thisVal = thisItem?.Val;
                 bool needNullCheck = false;
@@ -3615,6 +3636,25 @@ public sealed partial class MethodLowerer
 
         _fn.SwitchToBlock(bNonNull);
         uint ok = _fn.Call("is_assignable", true, objPtr, _fn.Icon(NcirType.I32, targetTid))!.Value;
+        var bFail = _fn.CreateBlock();
+        _fn.BrIf(ok, bDone, bFail);
+
+        _fn.SwitchToBlock(bFail);
+        if (_ehRegions.Length > 0) FlushLiveStackRoots(stack);
+        _fn.Call(_ctx.GetColdThrowHelper("System.InvalidCastException"), false);
+        _fn.Trap(48);
+
+        _fn.SwitchToBlock(bDone);
+    }
+
+    private void EmitUnboxCheck(uint objPtr, TypeDesc targetType, List<StackItem> stack)
+    {
+        if (targetType is DefinedTypeDesc ndt && ndt.IsNullable) targetType = ndt.TypeArgs[0];
+        int targetTid = _ctx.TryGetTypeId(targetType);
+        if (targetTid == 0 || targetType == _u.ObjectType) return;
+
+        uint ok = _fn.Call("is_unbox_compatible", true, objPtr, _fn.Icon(NcirType.I32, targetTid))!.Value;
+        var bDone = _fn.CreateBlock();
         var bFail = _fn.CreateBlock();
         _fn.BrIf(ok, bDone, bFail);
 
