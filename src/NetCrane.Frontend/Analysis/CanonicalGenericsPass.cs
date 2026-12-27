@@ -876,7 +876,7 @@ public static class CanonicalGenericsPass
         if (rep.IsVirtual) return false;
         foreach (var m in members)
         {
-            if (world.DelegateTargets.Contains(m) || virtualDispatchImpls.Contains(m))
+            if (world.DelegateTargets.Contains(m) || world.FunctionPointerTargets.Contains(m) || virtualDispatchImpls.Contains(m))
                 return false;
         }
         group.DictFromThis = false;

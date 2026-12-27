@@ -73,6 +73,22 @@ public class EndToEndTests
     }
 
     [Fact]
+    public void FunctionPointers_AreCallable()
+    {
+        string bin = CompileSample("samples/FunctionPointers/Program.cs", "netwasm");
+        try
+        {
+            var (rc, stdout, stderr) = Run(bin);
+            Assert.True(rc == 0, $"FunctionPointers failed ({rc}): {stderr}");
+            Assert.Equal("pointer 5\nconstructor 5\ndelegate 9\ngeneric String Object\n", stdout.Replace("\r\n", "\n"));
+        }
+        finally
+        {
+            File.Delete(bin);
+        }
+    }
+
+    [Fact]
     public void HelloWorld_EmitsClifAndRunsNatively()
     {
         string clifPath = Path.Combine(Path.GetTempPath(), $"nc_hello_{Guid.NewGuid():N}.clif");

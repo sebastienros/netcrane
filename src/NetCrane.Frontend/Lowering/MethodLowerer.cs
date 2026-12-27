@@ -2798,8 +2798,9 @@ public sealed partial class MethodLowerer
             case IlOpCode.Ldftn:
             {
                 var target = _u.ResolveMethodEntity(_method.Assembly, MetadataTokens.EntityHandle(ins.Token), _genCtx);
-                if (_ctx.World.DelegateMethodIds.TryGetValue(target, out int mid))
-                    stack.Add(new(_fn.Icon(NcirType.Ptr, mid), _u.IntPtrType));
+                int index = _insts.FindIndex(i => i.Offset == ins.Offset);
+                if (_u.IsDelegateLdftn(_method.Assembly, _insts, index, _genCtx))
+                    stack.Add(new(_fn.Icon(NcirType.Ptr, _ctx.World.DelegateMethodIds[target]), _u.IntPtrType));
                 else
                     stack.Add(new(_fn.FuncAddr(_ctx.GetMethodSymbol(target)), _u.IntPtrType));
                 break;

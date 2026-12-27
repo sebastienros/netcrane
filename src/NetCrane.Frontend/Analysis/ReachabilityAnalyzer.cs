@@ -21,6 +21,8 @@ public sealed class ClosedWorld
     public required HashSet<FieldDesc> ReachableStaticFields { get; init; }
     public required HashSet<MethodDesc> VirtualCallTargets { get; init; }
     public required HashSet<MethodDesc> DelegateTargets { get; init; }
+    /// <summary>Methods whose code address is taken with <c>&amp;Method</c> (as opposed to wrapped in a delegate).</summary>
+    public required HashSet<MethodDesc> FunctionPointerTargets { get; init; }
     public required HashSet<string> StringLiterals { get; init; }
     public required HashSet<TypeDesc> TypeTokenTypes { get; init; }
     /// <summary>Map: virtual/interface declaration -> concrete (concreteType -> implMethod) targets among allocated types.</summary>
@@ -62,6 +64,7 @@ public sealed class ReachabilityAnalyzer
     private readonly Dictionary<MethodDesc, MethodTrimInfo> _trimInfos = new();
     private bool _needsRuntimeTypeObjects;
     private bool _entryPointUsesArgs;
+    private readonly HashSet<MethodDesc> _functionPointerTargets = new();
     private bool _needsStackTraces;
     private bool _exceptionToStringReachable;
     private bool _userHasCatchHandler;
@@ -262,6 +265,7 @@ public sealed class ReachabilityAnalyzer
             ReachableStaticFields = _reachableStaticFields,
             VirtualCallTargets = _virtualCallTargets,
             DelegateTargets = _delegateTargets,
+            FunctionPointerTargets = _functionPointerTargets,
             StringLiterals = _stringLiterals,
             TypeTokenTypes = _typeTokenTypes,
             DispatchMap = dispatchMap,
@@ -962,7 +966,8 @@ public sealed class ReachabilityAnalyzer
                     var h = MetadataTokens.EntityHandle(ins.Token);
                     var target = _u.ResolveMethodEntity(method.Assembly, h, ctx);
                     MarkMethodReachable(target);
-                    _delegateTargets.Add(target);
+                    if (_u.IsDelegateLdftn(method.Assembly, insts, i, ctx)) _delegateTargets.Add(target);
+                    else _functionPointerTargets.Add(target);
                     break;
                 }
                 case IlOpCode.Ldvirtftn:

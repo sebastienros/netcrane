@@ -702,6 +702,17 @@ public sealed class AssemblyUniverse : IDisposable
         return interned;
     }
 
+    /// <summary>
+    /// Distinguishes the two meanings of <c>ldftn</c>: a delegate construction (<c>ldftn; newobj SomeDelegate::.ctor</c>),
+    /// which carries a MethodId, and a raw function pointer (<c>delegate*&lt;...&gt; p = &amp;M</c>), which must be a code address.
+    /// </summary>
+    public bool IsDelegateLdftn(LoadedAssembly asm, List<IlInstruction> insts, int index, GenericContext ctx)
+    {
+        if (index + 1 >= insts.Count || insts[index + 1].OpCode != IlOpCode.Newobj) return false;
+        var ctor = ResolveMethodEntity(asm, System.Reflection.Metadata.Ecma335.MetadataTokens.EntityHandle(insts[index + 1].Token), ctx);
+        return ctor.DeclaringType.IsDelegate;
+    }
+
     public TypeDesc ResolveTypeEntity(LoadedAssembly scopeAsm, EntityHandle handle, GenericContext ctx)
     {
         var r = scopeAsm.Reader;
