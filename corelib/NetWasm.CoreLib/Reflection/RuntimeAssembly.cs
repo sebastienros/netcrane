@@ -170,6 +170,24 @@ namespace System.Reflection
         // Whether the module or the type-symbols sidecar names this assembly.
         internal bool IsNamed => DisplayName is not null;
 
+        public override object[] GetCustomAttributes(bool inherit) => Array.Empty<Attribute>();
+
+        public override object[] GetCustomAttributes(Type attributeType, bool inherit)
+        {
+            ArgumentNullException.ThrowIfNull(attributeType);
+            if (attributeType == typeof(AssemblyInformationalVersionAttribute) && GetName().Version is { } version)
+            {
+                return new Attribute[] { new AssemblyInformationalVersionAttribute(version.ToString()) };
+            }
+            return Array.Empty<Attribute>();
+        }
+
+        public override bool IsDefined(Type attributeType, bool inherit)
+        {
+            ArgumentNullException.ThrowIfNull(attributeType);
+            return attributeType == typeof(AssemblyInformationalVersionAttribute) && GetName().Version is not null;
+        }
+
         // The display name (Name, Version=..., Culture=..., PublicKeyToken=...): the module's, which the compiler
         // writes when the program asks for assembly names, else the type-symbols sidecar's, in the entry just past
         // the type IDs by the assembly's index.

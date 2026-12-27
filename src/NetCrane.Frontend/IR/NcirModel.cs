@@ -773,6 +773,43 @@ public sealed class NcirModule
     public Dictionary<string, NcirDataObject> DataObjects { get; } = new(StringComparer.Ordinal);
     public List<NcirFunction> Functions { get; } = new();
 
+    private Stream? _funcStream;
+    private BinaryWriter? _funcStreamWriter;
+    private Dictionary<string, uint>? _streamStrToIdx;
+    private List<string>? _streamStrings;
+    private int _streamedFuncCount;
+
+    public int TotalFunctionCount => _streamedFuncCount + Functions.Count;
+
+    public void EnableFunctionStreaming(Stream funcTempStream)
+    {
+        _funcStream = funcTempStream;
+        _funcStreamWriter = new BinaryWriter(funcTempStream, Encoding.UTF8, leaveOpen: true);
+        _streamStrToIdx = new Dictionary<string, uint>(StringComparer.Ordinal);
+        _streamStrings = new List<string>();
+        _streamedFuncCount = 0;
+    }
+
+    private uint InternStreamString(string s)
+    {
+        if (_streamStrToIdx!.TryGetValue(s, out uint idx)) return idx;
+        idx = (uint)_streamStrings!.Count;
+        _streamStrToIdx[s] = idx;
+        _streamStrings.Add(s);
+        return idx;
+    }
+
+    public void FlushFunctions()
+    {
+        if (_funcStreamWriter is null || Functions.Count == 0) return;
+        for (int f = 0; f < Functions.Count; f++)
+        {
+            WriteFunctionBinary(_funcStreamWriter, Functions[f], InternStreamString);
+            _streamedFuncCount++;
+        }
+        Functions.Clear();
+    }
+
     public void DeclareExtern(string name, NcirType[] paramTypes, NcirType[] returnTypes)
     {
         if (!ExternFuncs.ContainsKey(name))
@@ -802,37 +839,54 @@ public sealed class NcirModule
     }
 
     /// <summary>
-    /// Writes compact binary NCIR v1 ("NCIR\x01") with interned symbol table and raw data blobs.
+    /// Writes compact binary NCIR v2 ("NCIR\x02") with interned symbol table and raw data blobs.
     /// </summary>
     public void WriteBinary(Stream stream)
     {
-        // 1. Collect interned string table
-        var strToIdx = new Dictionary<string, uint>(StringComparer.Ordinal);
-        var strings = new List<string>();
-        uint Intern(string s)
+        Dictionary<string, uint> strToIdx;
+        List<string> strings;
+        Func<string, uint> intern;
+
+        if (_funcStream is not null && _funcStreamWriter is not null)
         {
-            if (strToIdx.TryGetValue(s, out uint idx)) return idx;
-            idx = (uint)strings.Count;
-            strToIdx[s] = idx;
-            strings.Add(s);
-            return idx;
+            FlushFunctions();
+            _funcStreamWriter.Flush();
+            strToIdx = _streamStrToIdx!;
+            strings = _streamStrings!;
+            intern = InternStreamString;
+        }
+        else
+        {
+            strToIdx = new Dictionary<string, uint>(StringComparer.Ordinal);
+            strings = new List<string>();
+            intern = s =>
+            {
+                if (strToIdx.TryGetValue(s, out uint idx)) return idx;
+                idx = (uint)strings.Count;
+                strToIdx[s] = idx;
+                strings.Add(s);
+                return idx;
+            };
         }
 
-        foreach (var ext in ExternFuncs.Values) Intern(ext.Name);
+        foreach (var ext in ExternFuncs.Values) intern(ext.Name);
         foreach (var d in DataObjects.Values)
         {
-            Intern(d.Name);
-            foreach (var r in d.Relocs) Intern(r.Target);
+            intern(d.Name);
+            foreach (var r in d.Relocs) intern(r.Target);
         }
-        foreach (var fn in Functions)
+        if (_funcStream is null)
         {
-            Intern(fn.Name);
-            foreach (var blk in fn.Blocks)
+            foreach (var fn in Functions)
             {
-                var insts = blk.Insts;
-                for (int i = 0; i < insts.Count; i++)
+                intern(fn.Name);
+                foreach (var blk in fn.Blocks)
                 {
-                    if (insts[i].Str is string sym) Intern(sym);
+                    var insts = blk.Insts;
+                    for (int i = 0; i < insts.Count; i++)
+                    {
+                        if (insts[i].Str is string sym) intern(sym);
+                    }
                 }
             }
         }
@@ -902,48 +956,65 @@ public sealed class NcirModule
         }
 
         // Functions
-        bw.Write((uint)Functions.Count);
-        foreach (var fn in Functions)
+        if (_funcStream is not null)
         {
-            bw.Write(strToIdx[fn.Name]);
-            bw.Write((byte)(fn.Exported ? 1 : 0));
-            bw.Write((ushort)fn.Params.Count);
-            foreach (var p in fn.Params) bw.Write((byte)p);
-            bw.Write((ushort)fn.Returns.Count);
-            foreach (var r in fn.Returns) bw.Write((byte)r);
-            bw.Write((uint)fn.Vars.Count);
-            foreach (var v in fn.Vars) bw.Write((byte)v);
-            bw.Write((uint)fn.StackSlots.Count);
-            foreach (var s in fn.StackSlots)
+            bw.Write((uint)_streamedFuncCount);
+            bw.Flush();
+            _funcStream.Position = 0;
+            _funcStream.CopyTo(stream);
+        }
+        else
+        {
+            bw.Write((uint)Functions.Count);
+            foreach (var fn in Functions)
             {
-                bw.Write(s.Size);
-                bw.Write(s.AlignShift);
+                WriteFunctionBinary(bw, fn, intern);
             }
-            bw.Write((uint)fn.Blocks.Count);
-            foreach (var blk in fn.Blocks)
+            bw.Flush();
+        }
+    }
+
+    private static void WriteFunctionBinary(BinaryWriter bw, NcirFunction fn, Func<string, uint> intern)
+    {
+        bw.Write(intern(fn.Name));
+        bw.Write((byte)(fn.Exported ? 1 : 0));
+        bw.Write((ushort)fn.Params.Count);
+        foreach (var p in fn.Params) bw.Write((byte)p);
+        bw.Write((ushort)fn.Returns.Count);
+        foreach (var r in fn.Returns) bw.Write((byte)r);
+        bw.Write((uint)fn.Vars.Count);
+        foreach (var v in fn.Vars) bw.Write((byte)v);
+        bw.Write((uint)fn.StackSlots.Count);
+        foreach (var s in fn.StackSlots)
+        {
+            bw.Write(s.Size);
+            bw.Write(s.AlignShift);
+        }
+        bw.Write((uint)fn.Blocks.Count);
+        foreach (var blk in fn.Blocks)
+        {
+            var insts = blk.Insts;
+            bw.Write((uint)insts.Count);
+            for (int i = 0; i < insts.Count; i++)
             {
-                var insts = blk.Insts;
-                bw.Write((uint)insts.Count);
-                for (int i = 0; i < insts.Count; i++)
+                ref readonly var ins = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(insts)[i];
+                bw.Write((byte)ins.Op);
+                switch (ins.Op)
                 {
-                    ref readonly var ins = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(insts)[i];
-                    bw.Write((byte)ins.Op);
-                    switch (ins.Op)
-                    {
-                        case NcirOp.Icon:
-                            bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.Imm64); break;
-                        case NcirOp.F32Con:
-                            bw.Write(ins.A); bw.Write(ins.B); break;
-                        case NcirOp.F64Con:
-                            bw.Write(ins.A); bw.Write(unchecked((ulong)ins.Imm64)); break;
-                        case NcirOp.UseVar:
-                        case NcirOp.DefVar:
-                            bw.Write(ins.A); bw.Write(ins.B); break;
-                        case NcirOp.StackAddr:
-                            bw.Write(ins.A); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); break;
-                        case NcirOp.GlobalAddr:
-                        case NcirOp.FuncAddr:
-                            bw.Write(ins.A); bw.Write(strToIdx[ins.Str!]); break;
+                    case NcirOp.Icon:
+                        bw.Write(ins.A); bw.Write((byte)ins.Type); bw.Write(ins.Imm64); break;
+                    case NcirOp.F32Con:
+                        bw.Write(ins.A); bw.Write(ins.B); break;
+                    case NcirOp.F64Con:
+                        bw.Write(ins.A); bw.Write(unchecked((ulong)ins.Imm64)); break;
+                    case NcirOp.UseVar:
+                    case NcirOp.DefVar:
+                        bw.Write(ins.A); bw.Write(ins.B); break;
+                    case NcirOp.StackAddr:
+                        bw.Write(ins.A); bw.Write(ins.B); bw.Write(unchecked((int)ins.C)); break;
+                    case NcirOp.GlobalAddr:
+                    case NcirOp.FuncAddr:
+                        bw.Write(ins.A); bw.Write(intern(ins.Str!)); break;
                         case NcirOp.Load:
                         case NcirOp.SLoad8:
                         case NcirOp.ULoad8:
@@ -989,7 +1060,7 @@ public sealed class NcirModule
                         case NcirOp.Call:
                             bw.Write(ins.Aux);
                             if (ins.Aux != 0) bw.Write(ins.A);
-                            bw.Write(strToIdx[ins.Str!]);
+                            bw.Write(intern(ins.Str!));
                             bw.Write((ushort)ins.U32Array!.Length);
                             foreach (uint a in ins.U32Array) bw.Write(a);
                             break;
@@ -1049,8 +1120,6 @@ public sealed class NcirModule
                     }
                 }
             }
-        }
-        bw.Flush();
     }
 
     private static readonly string[] IntCcNames = { "eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge" };

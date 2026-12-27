@@ -77,6 +77,7 @@ typedef struct {
     int value_contains_references;
     int value_registered;
     int registered;
+    uint8_t type_code;
     const size_t *reference_offsets;
     size_t reference_count;
     const size_t *value_reference_offsets;
@@ -1203,6 +1204,26 @@ u32 is_assignable(netwasm_reference_t object, u32 target_type_id)
         : is_type_assignable(*(u32 *)(uintptr_t)object, target_type_id);
 }
 
+NETWASM_EXPORT("is_unbox_compatible")
+u32 is_unbox_compatible(netwasm_reference_t object, u32 target_type_id)
+{
+    if (object == 0) {
+        return 0;
+    }
+    u32 actual_type_id = *(u32 *)(uintptr_t)object;
+    if (actual_type_id == target_type_id) {
+        return 1;
+    }
+    if (actual_type_id < type_capacity && target_type_id < type_capacity) {
+        uint8_t atc = type_descriptors[actual_type_id].type_code;
+        uint8_t ttc = type_descriptors[target_type_id].type_code;
+        if (atc == ttc && atc >= 5 && atc <= 12) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Shared arrays (CoreLib's SharedArrays): Array.CreateInstance's arrays of a reference element the program has no
    array type of, which keep that element in their header as any array of references does. Their casting lists hold
    what every array of their shape converts to. A program that allocates them registers their type ids by shape (the
@@ -1827,6 +1848,7 @@ void register_types(netwasm_address_t table)
                 type_table_bitmap(table, type_table_read(table, layout + size_bits, bitmap_index_bits), bits, scratch),
                 bits, (netwasm_address_t)(uintptr_t)assignable_ids, count,
                 (flags >> 29) & 1, (flags >> 2) & 1);
+            type_descriptors[id].type_code = (uint8_t)((flags >> 24) & 0x1fu);
             if ((flags >> 8) & 1) {
                 type_data_kinds[id] = NETWASM_OBJECT_DATA_ARRAY;
             }
@@ -2728,6 +2750,30 @@ u32 runtime_helpers_equals(
         }
     }
     return 1;
+}
+
+NETWASM_EXPORT("value_type_hash_code")
+u32 value_type_hash_code(netwasm_reference_t object)
+{
+    if (object == 0) {
+        return 0;
+    }
+    u32 type_id = *(const u32 *)(uintptr_t)object;
+    if (type_id >= type_capacity) {
+        __builtin_trap();
+    }
+    TypeDescriptor *entry = &type_descriptors[type_id];
+    if (!entry->registered || !entry->value_registered) {
+        return type_id;
+    }
+    const unsigned char *bytes = (const unsigned char *)(uintptr_t)(
+        object + entry->boxed_payload_offset);
+    u32 hash = 2166136261u ^ type_id;
+    for (netwasm_address_t i = 0; i < entry->value_size; i++) {
+        hash ^= (u32)bytes[i];
+        hash *= 16777619u;
+    }
+    return hash;
 }
 
 NETWASM_FINALIZATION_EXPORT("allocate_finalizable")

@@ -836,5 +836,29 @@ public class FrontendUnitTests
             ins.C == (uint)TargetLayoutEngine.ArrayLengthOffset &&
             ((NcirMemFlags)ins.Aux & NcirMemFlags.ReadOnly) != 0);
     }
+
+    [Fact]
+    public void NonTargetOsPInvoke_AllowsCoreLibLibcMathOnAllOperatingSystems()
+    {
+        // NetWasm.CoreLib's RuntimeImports.Libm.cs binds standard C math (sin, cos, pow, ...) via "libc"
+        // and must stay enabled on Linux, macOS, and Windows (MSVC UCRT).
+        Assert.False(IntrinsicLowerer.IsNonTargetOsPInvoke("libc", isCoreLib: true, isLinux: true, isMacOs: false, isWindows: false));
+        Assert.False(IntrinsicLowerer.IsNonTargetOsPInvoke("libc", isCoreLib: true, isLinux: false, isMacOs: true, isWindows: false));
+        Assert.False(IntrinsicLowerer.IsNonTargetOsPInvoke("libc", isCoreLib: true, isLinux: false, isMacOs: false, isWindows: true));
+
+        // NetCrane native runtime bridge is linked on every OS.
+        Assert.False(IntrinsicLowerer.IsNonTargetOsPInvoke("netcrane_native", isCoreLib: true, isLinux: false, isMacOs: false, isWindows: true));
+
+        // Non-CoreLib POSIX/platform-specific modules are stubbed on mismatched OSes.
+        Assert.True(IntrinsicLowerer.IsNonTargetOsPInvoke("libc", isCoreLib: false, isLinux: false, isMacOs: false, isWindows: true));
+        Assert.False(IntrinsicLowerer.IsNonTargetOsPInvoke("libc", isCoreLib: false, isLinux: true, isMacOs: false, isWindows: false));
+        Assert.True(IntrinsicLowerer.IsNonTargetOsPInvoke("kernel32.dll", isCoreLib: false, isLinux: true, isMacOs: false, isWindows: false));
+        Assert.True(IntrinsicLowerer.IsNonTargetOsPInvoke("kernel32.dll", isCoreLib: false, isLinux: false, isMacOs: true, isWindows: false));
+        Assert.False(IntrinsicLowerer.IsNonTargetOsPInvoke("kernel32.dll", isCoreLib: false, isLinux: false, isMacOs: false, isWindows: true));
+        Assert.True(IntrinsicLowerer.IsNonTargetOsPInvoke("libSystem.Native.so", isCoreLib: false, isLinux: false, isMacOs: false, isWindows: true));
+        Assert.True(IntrinsicLowerer.IsNonTargetOsPInvoke("libSystem.Native.so", isCoreLib: false, isLinux: false, isMacOs: true, isWindows: false));
+        Assert.True(IntrinsicLowerer.IsNonTargetOsPInvoke("QCall", isCoreLib: true, isLinux: true, isMacOs: false, isWindows: false));
+    }
 }
+
 

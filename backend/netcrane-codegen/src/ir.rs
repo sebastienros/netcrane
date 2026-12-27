@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct NcirModule {
     #[allow(dead_code)]
     pub pointer_size: u8,
@@ -34,7 +34,7 @@ pub enum NcirType {
     V128,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct NcirExternFunc {
     pub name: String,
     #[serde(default)]
@@ -43,7 +43,7 @@ pub struct NcirExternFunc {
     pub returns: Vec<NcirType>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct NcirDataObject {
     pub name: String,
     #[serde(default)]
@@ -66,7 +66,7 @@ fn default_align() -> u64 {
     8
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct NcirDataReloc {
     pub offset: u32,
     pub kind: String, // "func" | "data"
@@ -75,7 +75,7 @@ pub struct NcirDataReloc {
     pub addend: i64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct NcirFunction {
     pub name: String,
     #[serde(default)]
@@ -91,7 +91,7 @@ pub struct NcirFunction {
     pub blocks: Vec<NcirBlock>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct NcirStackSlot {
     pub size: u32,
     #[serde(default = "default_slot_align")]
@@ -102,12 +102,12 @@ fn default_slot_align() -> u8 {
     4
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct NcirBlock {
     pub insts: Vec<NcirInst>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum NcirInst {
     // Constants

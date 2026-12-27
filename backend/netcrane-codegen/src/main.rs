@@ -69,34 +69,36 @@ fn main() {
         }
     };
 
-    let raw_bytes = match fs::read(&input_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Error reading '{}': {e}", input_path.display());
-            process::exit(1);
-        }
-    };
-
-    let ncir: ir::NcirModule = if raw_bytes.starts_with(b"NCIR") {
-        match bin_ir::parse_binary(&raw_bytes) {
-            Ok(m) => m,
+    let ncir: ir::NcirModule = {
+        let raw_bytes = match fs::read(&input_path) {
+            Ok(b) => b,
             Err(e) => {
-                eprintln!("Error parsing binary NCIR '{}': {e}", input_path.display());
+                eprintln!("Error reading '{}': {e}", input_path.display());
                 process::exit(1);
             }
-        }
-    } else {
-        match serde_json::from_slice(&raw_bytes) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("Error parsing NCIR JSON '{}': {e}", input_path.display());
-                process::exit(1);
+        };
+
+        if raw_bytes.starts_with(b"NCIR") {
+            match bin_ir::parse_binary(&raw_bytes) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("Error parsing binary NCIR '{}': {e}", input_path.display());
+                    process::exit(1);
+                }
+            }
+        } else {
+            match serde_json::from_slice(&raw_bytes) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("Error parsing NCIR JSON '{}': {e}", input_path.display());
+                    process::exit(1);
+                }
             }
         }
     };
 
     let compiled = match lower::compile_module(
-        &ncir,
+        ncir,
         opt_override.as_deref(),
         emit_clif.is_some(),
         target_triple.as_deref(),

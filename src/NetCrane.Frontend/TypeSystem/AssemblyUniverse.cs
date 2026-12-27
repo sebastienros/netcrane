@@ -43,6 +43,7 @@ public sealed class AssemblyUniverse : IDisposable
     public LoadedAssembly CoreLib { get; private set; } = null!;
     public LoadedAssembly EntryAssembly { get; private set; } = null!;
     public IReadOnlyList<LoadedAssembly> Assemblies => _assemblies;
+    public string? SharedFrameworkDir => _sharedFrameworkDir;
 
     // Well-known core types
     public DefinedTypeDesc VoidType { get; private set; } = null!;
@@ -301,7 +302,7 @@ public sealed class AssemblyUniverse : IDisposable
 
     public DefinedTypeDesc GetDefinedType(LoadedAssembly asm, TypeDefinitionHandle handle, TypeDesc[] typeArgs)
     {
-        string key = typeArgs.Length == 0 ? "" : string.Join("|", typeArgs.Select(t => t.FullName));
+        string key = typeArgs.Length == 0 ? "" : string.Join("|", typeArgs.Select(t => t.UniqueKey));
         if (_definedTypes.TryGetValue((asm.Index, handle, key), out var cached))
             return cached;
 
@@ -329,7 +330,8 @@ public sealed class AssemblyUniverse : IDisposable
             Name = name,
             TypeArgs = typeArgs,
             Attributes = td.Attributes,
-            DeclaringType = declType
+            DeclaringType = declType,
+            GenericParameterCount = td.GetGenericParameters().Count
         };
 
         // Insert into cache BEFORE classifying to break cycles (e.g., System.Object / System.Enum)
@@ -600,17 +602,7 @@ public sealed class AssemblyUniverse : IDisposable
             var fd = r.GetFieldDefinition(fh);
             var ft = fd.DecodeSignature(sigProvider, ctx);
             int offset = fd.GetOffset();
-            byte[]? rvaBytes = null;
-            if ((fd.Attributes & FieldAttributes.HasFieldRVA) != 0)
-            {
-                int rva = fd.GetRelativeVirtualAddress();
-                if (rva != 0)
-                {
-                    var sec = type.Assembly.PeReader.GetSectionData(rva);
-                    // Read a generous slice or exact field size later; store available section slice
-                    rvaBytes = sec.GetContent().ToArray();
-                }
-            }
+            int rva = (fd.Attributes & FieldAttributes.HasFieldRVA) != 0 ? fd.GetRelativeVirtualAddress() : 0;
             list.Add(new FieldDesc
             {
                 DeclaringType = type,
@@ -620,7 +612,7 @@ public sealed class AssemblyUniverse : IDisposable
                 FieldType = ft,
                 Attributes = fd.Attributes,
                 ExplicitOffset = offset >= 0 ? offset : null,
-                RvaData = rvaBytes
+                FieldRva = rva
             });
         }
         _fieldsCache[type] = list;
@@ -648,6 +640,7 @@ public sealed class AssemblyUniverse : IDisposable
 
     public MethodDesc GetMethod(DefinedTypeDesc declaringType, MethodDefinitionHandle mh, TypeDesc[] methodTypeArgs)
     {
+        string? mKey = null;
         if (methodTypeArgs.Length == 0)
         {
             if (_nonGenericMethodCache.TryGetValue((declaringType, mh), out var cachedNg))
@@ -655,7 +648,7 @@ public sealed class AssemblyUniverse : IDisposable
         }
         else
         {
-            string mKey = string.Join("|", methodTypeArgs.Select(t => t.FullName));
+            mKey = string.Join("|", methodTypeArgs.Select(t => t.UniqueKey));
             if (_genericMethodCache.TryGetValue((declaringType, mh, mKey), out var cachedG))
                 return cachedG;
         }
@@ -668,6 +661,7 @@ public sealed class AssemblyUniverse : IDisposable
 
         string? dllMod = null;
         string? dllEntry = null;
+        bool dllSetLastError = false;
         if ((md.Attributes & MethodAttributes.PinvokeImpl) != 0)
         {
             var imp = md.GetImport();
@@ -676,6 +670,7 @@ public sealed class AssemblyUniverse : IDisposable
                 dllMod = r.GetString(r.GetModuleReference(imp.Module).Name);
                 dllEntry = r.GetString(imp.Name);
                 if (string.IsNullOrEmpty(dllEntry)) dllEntry = name;
+                dllSetLastError = (imp.Attributes & MethodImportAttributes.SetLastError) != 0;
             }
         }
 
@@ -692,7 +687,8 @@ public sealed class AssemblyUniverse : IDisposable
             ImplAttributes = md.ImplAttributes,
             HasThis = sig.Header.IsInstance,
             DllImportModule = dllMod,
-            DllImportEntryPoint = dllEntry
+            DllImportEntryPoint = dllEntry,
+            DllImportSetLastError = dllSetLastError
         };
         if (!_methodIntern.TryGetValue(candidate, out var interned))
         {
@@ -702,7 +698,7 @@ public sealed class AssemblyUniverse : IDisposable
         if (methodTypeArgs.Length == 0)
             _nonGenericMethodCache[(declaringType, mh)] = interned;
         else
-            _genericMethodCache[(declaringType, mh, string.Join("|", methodTypeArgs.Select(t => t.FullName)))] = interned;
+            _genericMethodCache[(declaringType, mh, mKey!)] = interned;
         return interned;
     }
 

@@ -112,7 +112,12 @@ namespace System
         {
             ArgumentNullException.ThrowIfNull(nullableType);
 
-#if NETWASM
+#if NETCRANE
+            if (!nullableType.IsNullable)
+                return null;
+            int underlyingId = RuntimeTypeTable.NullableUnderlying(nullableType.SemanticTypeId);
+            return underlyingId == 0 ? null : Type.GetTypeFromSemanticId(underlyingId);
+#elif NETWASM
             // NetWasm: reading a type's generic arguments needs runtime generic type metadata, which NetWasm does not
             // deploy.
             throw new PlatformNotSupportedException(

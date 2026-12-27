@@ -68,21 +68,39 @@ public static class CompileTimeConstants
         string decl = target.DeclaringType is DefinedTypeDesc dt ? dt.BaseFullName : target.DeclaringType.FullName;
         string name = target.Name;
 
-        // 1. Hardware SIMD intrinsics: Vector128 is lowered directly to Cranelift v128 (SSE2+ / NEON);
-        //    platform-specific X86/Arm/Wasm and Vector64/256/512/Vector<T> fold to false.
-        if (decl == "System.Runtime.Intrinsics.Vector128`1" &&
-            target.DeclaringType is DefinedTypeDesc v128Dt && v128Dt.TypeArgs.Length == 1)
+        // 1. Hardware SIMD intrinsics: Vector128 is lowered directly to Cranelift v128 (SSE2+ / NEON).
+        //    Vector64/128/256/512<T>.IsSupported, Scalar<T>.IsSupported, and System.Numerics.Vector<T>.IsSupported
+        //    test whether element type T is one of the 12 supported numeric primitive types (not hardware support);
+        //    only ISA-specific X86/Arm/Wasm classes and Vector64/256/512/Vector IsHardwareAccelerated fold to false.
+        if (decl is "System.Runtime.Intrinsics.Vector64`1"
+                or "System.Runtime.Intrinsics.Vector128`1"
+                or "System.Runtime.Intrinsics.Vector256`1"
+                or "System.Runtime.Intrinsics.Vector512`1"
+                or "System.Runtime.Intrinsics.Scalar`1"
+                or "System.Numerics.Vector`1" &&
+            target.DeclaringType is DefinedTypeDesc vecDt && vecDt.TypeArgs.Length == 1)
         {
             if (name == "get_IsSupported")
             {
-                value = Lowering.Vector128Intrinsics.TryGetLane(v128Dt.TypeArgs[0], out _, out _, out _, out _) ? 1 : 0;
+                value = Lowering.Vector128Intrinsics.TryGetLane(vecDt.TypeArgs[0], out _, out _, out _, out _) ? 1 : 0;
                 return true;
             }
             if (name == "get_Count" &&
-                Lowering.Vector128Intrinsics.TryGetLane(v128Dt.TypeArgs[0], out _, out _, out _, out int laneCount))
+                Lowering.Vector128Intrinsics.TryGetLane(vecDt.TypeArgs[0], out _, out _, out int elemSize, out _))
             {
-                value = laneCount;
-                return true;
+                int vecBytes = decl switch
+                {
+                    "System.Runtime.Intrinsics.Vector64`1" => 8,
+                    "System.Runtime.Intrinsics.Vector128`1" => 16,
+                    "System.Runtime.Intrinsics.Vector256`1" => 32,
+                    "System.Runtime.Intrinsics.Vector512`1" => 64,
+                    _ => 0,
+                };
+                if (vecBytes != 0)
+                {
+                    value = vecBytes / elemSize;
+                    return true;
+                }
             }
         }
         if (decl == "System.Runtime.Intrinsics.Vector128" && name == "get_IsHardwareAccelerated")
@@ -94,8 +112,9 @@ public static class CompileTimeConstants
             return true;
         }
         if (name == "get_IsSupported" &&
-            (decl.StartsWith("System.Runtime.Intrinsics.", StringComparison.Ordinal) ||
-             decl == "System.Numerics.Vector`1"))
+            (decl.StartsWith("System.Runtime.Intrinsics.X86.", StringComparison.Ordinal) ||
+             decl.StartsWith("System.Runtime.Intrinsics.Arm.", StringComparison.Ordinal) ||
+             decl.StartsWith("System.Runtime.Intrinsics.Wasm.", StringComparison.Ordinal)))
         {
             value = 0;
             return true;
@@ -188,6 +207,37 @@ public static class CompileTimeConstants
             return true;
         }
         if (decl == "System.Diagnostics.Metrics.Meter" && name == "get_IsSupported")
+        {
+            value = 0;
+            return true;
+        }
+        if (decl == "System.Runtime.CompilerServices.RuntimeFeature" &&
+            name is "get_IsDynamicCodeSupported" or "get_IsDynamicCodeCompiled")
+        {
+            value = 0;
+            return true;
+        }
+        if (decl == "System.Linq.Enumerable" && name == "get_IsSizeOptimized")
+        {
+            value = 1;
+            return true;
+        }
+        if (decl == "System.Net.Http.GlobalHttpSettings+SocketsHttpHandler" && name == "get_AllowHttp3")
+        {
+            value = 0;
+            return true;
+        }
+        if (decl == "System.Net.Http.GlobalHttpSettings+DiagnosticsHandler" && name == "get_EnableActivityPropagation")
+        {
+            value = 0;
+            return true;
+        }
+        if (decl == "System.Net.Http.GlobalHttpSettings+MetricsHandler" && name == "get_IsGloballyEnabled")
+        {
+            value = 0;
+            return true;
+        }
+        if (decl == "System.Reflection.Metadata.MetadataUpdater" && name == "get_IsSupported")
         {
             value = 0;
             return true;

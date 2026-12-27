@@ -54,17 +54,72 @@ public static class IntrinsicLowerer
         return fn;
     }
 
+    public static bool IsNonTargetOsPInvoke(MethodDesc method, LoadedAssembly coreLib) =>
+        IsNonTargetOsPInvoke(
+            method.DllImportModule,
+            isCoreLib: method.Assembly == coreLib,
+            isLinux: OperatingSystem.IsLinux(),
+            isMacOs: OperatingSystem.IsMacOS(),
+            isWindows: OperatingSystem.IsWindows());
+
+    public static bool IsNonTargetOsPInvoke(string? module, bool isCoreLib, bool isLinux, bool isMacOs, bool isWindows)
+    {
+        if (string.IsNullOrEmpty(module)) return true;
+        if (string.Equals(module, "QCall", StringComparison.OrdinalIgnoreCase)) return true;
+        if (isLinux)
+        {
+            if (module.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                module.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase) ||
+                module.StartsWith("api-ms-", StringComparison.OrdinalIgnoreCase) ||
+                module.StartsWith("/System/Library/", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(module, "libproc", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(module, "libSystem", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        else if (isMacOs)
+        {
+            if (module.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                module.EndsWith(".so", StringComparison.OrdinalIgnoreCase) ||
+                module.StartsWith("api-ms-", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        else if (isWindows)
+        {
+            // NetWasm.CoreLib declares standard C math functions (sin, cos, pow, ...) in RuntimeImports.Libm.cs
+            // via [LibraryImport("libc")], which link directly against MSVC UCRT on Windows.
+            if (module.EndsWith(".so", StringComparison.OrdinalIgnoreCase) ||
+                module.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase) ||
+                module.StartsWith("/System/Library/", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(module, "libproc", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(module, "libSystem", StringComparison.OrdinalIgnoreCase) ||
+                (!isCoreLib && string.Equals(module, "libc", StringComparison.OrdinalIgnoreCase)))
+                return true;
+        }
+        return false;
+    }
+
     private static void EmitPInvokeWrapper(CompilationContext ctx, MethodDesc method)
     {
-        ctx.EnsurePInvokeExtern(method);
         var fn = BeginFunction(ctx, method, out var pVars);
 
+        if (IsNonTargetOsPInvoke(method, ctx.Universe.CoreLib) || method.ReturnType.IsStruct)
+        {
+            fn.Call(ctx.GetColdThrowHelper("System.PlatformNotSupportedException"), false);
+            fn.Trap(11);
+            ctx.Module.Functions.Add(fn);
+            return;
+        }
+
+        bool sigMatches = ctx.EnsurePInvokeExtern(method);
+
+        var cParamTypes = new NcirType[method.ParamTypes.Length];
         var cArgs = new uint[method.ParamTypes.Length];
         for (int i = 0; i < method.ParamTypes.Length; i++)
         {
             uint v = fn.UseVar(pVars[i]);
             var mTy = CompilationContext.ToNcirScalarType(method.ParamTypes[i]);
             var cTy = CompilationContext.ToPInvokeNcirType(method.ParamTypes[i]);
+            cParamTypes[i] = cTy;
             if (mTy != cTy)
             {
                 v = fn.Conv("i_reduce", cTy, v);
@@ -72,16 +127,37 @@ public static class IntrinsicLowerer
             cArgs[i] = v;
         }
 
+        string entry = method.DllImportEntryPoint!;
+        if (method.DllImportSetLastError)
+        {
+            fn.Call("netcrane_set_errno", false, fn.Icon(NcirType.I32, 0));
+        }
+
         if (method.ReturnType.Primitive == PrimitiveKind.Void)
         {
-            fn.Call(method.DllImportEntryPoint!, false, cArgs);
+            if (sigMatches)
+                fn.Call(entry, false, cArgs);
+            else
+                fn.CallIndirect(fn.FuncAddr(entry), cParamTypes, null, cArgs);
+            if (method.DllImportSetLastError)
+            {
+                uint err = fn.Call("netcrane_get_errno", true)!.Value;
+                fn.Call("netcrane_set_last_pinvoke_error", false, err);
+            }
             fn.Return();
         }
         else
         {
-            uint rv = fn.Call(method.DllImportEntryPoint!, true, cArgs)!.Value;
             var mRet = CompilationContext.ToNcirScalarType(method.ReturnType);
             var cRet = CompilationContext.ToPInvokeNcirType(method.ReturnType);
+            uint rv = sigMatches
+                ? fn.Call(entry, true, cArgs)!.Value
+                : fn.CallIndirect(fn.FuncAddr(entry), cParamTypes, cRet, cArgs)!.Value;
+            if (method.DllImportSetLastError)
+            {
+                uint err = fn.Call("netcrane_get_errno", true)!.Value;
+                fn.Call("netcrane_set_last_pinvoke_error", false, err);
+            }
             if (cRet != mRet)
             {
                 bool signed = method.ReturnType.Primitive is PrimitiveKind.SByte or PrimitiveKind.Int16;
@@ -466,7 +542,10 @@ public static class IntrinsicLowerer
                     fn.Return(fn.Call("array_get_lower_bound", true, fn.UseVar(pVars[0]), fn.UseVar(pVars[1]))!.Value);
                     break;
                 case "InternalClone":
-                    fn.Return(fn.Call("array_clone", true, fn.UseVar(pVars[0]))!.Value);
+                    fn.Return(fn.Call("array_clone", true,
+                        fn.UseVar(pVars[0]),
+                        fn.Icon(NcirType.I32, 0),
+                        fn.Icon(NcirType.I32, -1))!.Value);
                     break;
                 case "InternalCopy":
                     fn.Return(fn.Call("array_copy", true,
@@ -478,12 +557,115 @@ public static class IntrinsicLowerer
                     fn.Call("array_clear", false, fn.UseVar(pVars[0]), fn.UseVar(pVars[1]), fn.UseVar(pVars[2]));
                     fn.Return();
                     break;
+                case "InternalGetValue":
+                    fn.Return(fn.Call("array_get_value", true,
+                        fn.UseVar(pVars[0]), fn.UseVar(pVars[1]),
+                        fn.Icon(NcirType.I32, 0), fn.Icon(NcirType.Ptr, 0))!.Value);
+                    break;
+                case "InternalSetValue":
+                    fn.Return(fn.Call("array_set_value", true,
+                        fn.UseVar(pVars[0]), fn.UseVar(pVars[1]), fn.UseVar(pVars[2]),
+                        fn.Icon(NcirType.I32, 0), fn.Icon(NcirType.Ptr, 0))!.Value);
+                    break;
+                case "InternalElementType":
+                {
+                    uint elemTid = fn.Load(NcirType.I32, fn.UseVar(pVars[0]), TargetLayoutEngine.ArrayElementTypeIdOffset, NcirMemFlags.ReadOnly);
+                    uint typeObj = fn.Call("get_type_object", true, elemTid, fn.Icon(NcirType.I32, ctx.GetTypeId(ctx.Universe.RuntimeTypeType)))!.Value;
+                    fn.Return(typeObj);
+                    break;
+                }
+                case "InternalCreateInstance":
+                {
+                    uint elemTid = fn.UseVar(pVars[0]);
+                    uint len = fn.UseVar(pVars[1]);
+                    string tblSym = ctx.EnsureSzArrayMetaByElemTable();
+                    uint elemTid64 = fn.Conv("u_extend", NcirType.Ptr, elemTid);
+                    uint entryAddr = fn.BinOp("i_add", fn.GlobalAddr(tblSym), fn.BinOp("ishl", elemTid64, fn.Icon(NcirType.Ptr, 3)));
+                    uint arrTid = fn.Load(NcirType.I32, entryAddr, 0, NcirMemFlags.RodataTable);
+                    uint elemSz = fn.Load(NcirType.I32, entryAddr, 4, NcirMemFlags.RodataTable);
+                    var bNull = fn.CreateBlock();
+                    var bHasArr = fn.CreateBlock();
+                    var bRef = fn.CreateBlock();
+                    var bVal = fn.CreateBlock();
+                    fn.BrIf(fn.ICmp("eq", arrTid, fn.Icon(NcirType.I32, 0)), bNull, bHasArr);
+                    fn.SwitchToBlock(bNull);
+                    fn.Return(fn.Icon(NcirType.Ptr, 0));
+                    fn.SwitchToBlock(bHasArr);
+                    fn.BrIf(fn.ICmp("eq", elemSz, fn.Icon(NcirType.I32, 0)), bRef, bVal);
+                    fn.SwitchToBlock(bRef);
+                    fn.Return(fn.Call("allocate_reference_array", true, len, arrTid, elemTid)!.Value);
+                    fn.SwitchToBlock(bVal);
+                    fn.Return(fn.Call("allocate_value_array", true, len, arrTid, elemTid, elemSz)!.Value);
+                    break;
+                }
                 default:
                     fn.Return(fn.Icon(NcirType.Ptr, 0));
                     break;
             }
             ctx.Module.Functions.Add(fn);
             return;
+        }
+
+        // 9b. System.ValueType & System.Enum runtime hooks
+        if (decl == "System.ValueType")
+        {
+            if (name == "Equals")
+            {
+                fn.Return(fn.Call("runtime_helpers_equals", true, fn.UseVar(pVars[0]), fn.UseVar(pVars[1]))!.Value);
+                ctx.Module.Functions.Add(fn);
+                return;
+            }
+            if (name == "GetHashCode")
+            {
+                fn.Return(fn.Call("value_type_hash_code", true, fn.UseVar(pVars[0]))!.Value);
+                ctx.Module.Functions.Add(fn);
+                return;
+            }
+        }
+        if (decl == "System.Enum")
+        {
+            if (name == "InternalGetMetadata")
+            {
+                if (method.MethodTypeArgs.Length == 1)
+                {
+                    if (method.MethodTypeArgs[0] is DefinedTypeDesc enumDt && enumDt.IsEnum)
+                    {
+                        string metaSym = ctx.EnsureEnumMetadata(enumDt);
+                        fn.Return(fn.GlobalAddr(metaSym));
+                    }
+                    else
+                    {
+                        fn.Return(fn.Icon(NcirType.Ptr, 0));
+                    }
+                    ctx.Module.Functions.Add(fn);
+                    return;
+                }
+                if (method.ParamTypes.Length == 1)
+                {
+                    uint enumTypeObj = fn.UseVar(pVars[0]);
+                    uint tid = fn.Load(NcirType.I32, enumTypeObj, TargetLayoutEngine.ObjectHeaderSize, NcirMemFlags.ReadOnly);
+                    string tblSym = ctx.EnsureEnumMetadataTable();
+                    uint off = fn.BinOp("ishl", fn.Conv("u_extend", NcirType.Ptr, tid), fn.Icon(NcirType.Ptr, 3));
+                    uint metaPtr = fn.Load(NcirType.Ptr, fn.BinOp("i_add", fn.GlobalAddr(tblSym), off), 0, NcirMemFlags.RodataTable);
+                    fn.Return(metaPtr);
+                    ctx.Module.Functions.Add(fn);
+                    return;
+                }
+            }
+            if (name == "InternalBoxEnum" && method.ParamTypes.Length == 2)
+            {
+                uint enumTypeObj = fn.UseVar(pVars[0]);
+                uint rawVal = fn.UseVar(pVars[1]);
+                uint tid = fn.Load(NcirType.I32, enumTypeObj, TargetLayoutEngine.ObjectHeaderSize, NcirMemFlags.ReadOnly);
+                uint obj = fn.Call("allocate_object", true,
+                    fn.Icon(NcirType.Ptr, 16),
+                    tid,
+                    fn.Icon(NcirType.I32, 0))!.Value;
+                fn.Store(rawVal, obj, TargetLayoutEngine.ObjectHeaderSize);
+                fn.Return(obj);
+                ctx.Module.Functions.Add(fn);
+                return;
+            }
         }
 
         // 10. GC & Lifetime Runtime Hooks
@@ -693,6 +875,14 @@ public static class IntrinsicLowerer
                 fn.Return();
             else
                 fn.Return(rv!.Value);
+            ctx.Module.Functions.Add(fn);
+            return;
+        }
+
+        if (decl == "System.Runtime.Serialization.SerializationGuard" &&
+            name.Contains("ThrowIfDeserializationInProgress", StringComparison.Ordinal))
+        {
+            fn.Return();
             ctx.Module.Functions.Add(fn);
             return;
         }

@@ -247,6 +247,8 @@ public sealed partial class Thread : CriticalFinalizerObject
     }
     public void Start() => StartCore(null);
     public void Start(object? parameter) => StartCore(parameter);
+    public void UnsafeStart() => StartCore(null);
+    public void UnsafeStart(object? parameter) => StartCore(parameter);
 
     private void StartCore(object? parameter)
     {
@@ -323,6 +325,8 @@ public sealed partial class Thread : CriticalFinalizerObject
     public Thread(ParameterizedThreadStart start, int maxStackSize) { ArgumentNullException.ThrowIfNull(start); ArgumentOutOfRangeException.ThrowIfNegative(maxStackSize); throw Unsupported("creation"); }
     public void Start() => throw Unsupported("start");
     public void Start(object? parameter) => throw Unsupported("start");
+    public void UnsafeStart() => throw Unsupported("start");
+    public void UnsafeStart(object? parameter) => throw Unsupported("start");
     public void Join() => Join(-1);
     public bool Join(TimeSpan timeout) => Join(WaitHandle.ToTimeoutMilliseconds(timeout));
     public bool Join(int millisecondsTimeout) { ArgumentOutOfRangeException.ThrowIfLessThan(millisecondsTimeout, -1); throw Unsupported("join"); }

@@ -17,25 +17,52 @@ public static partial class CustomAttributeExtensions
     public static Attribute? GetCustomAttribute(
         this MemberInfo element,
         Type attributeType,
-        bool inherit) => RuntimeCustomAttributes.GetOne(
-            TypeTarget(element),
-            AttributeFilter(attributeType),
-            inherit);
+        bool inherit)
+    {
+        var filter = AttributeFilter(attributeType);
+#if NETCRANE
+        ArgumentNullException.ThrowIfNull(element);
+        return element is Type t ? RuntimeCustomAttributes.GetOne(t, filter, inherit) : null;
+#else
+        return RuntimeCustomAttributes.GetOne(TypeTarget(element), filter, inherit);
+#endif
+    }
 
     public static T? GetCustomAttribute<T>(this MemberInfo element)
         where T : Attribute => GetCustomAttribute<T>(element, inherit: true);
 
     public static T? GetCustomAttribute<T>(this MemberInfo element, bool inherit)
-        where T : Attribute => RuntimeCustomAttributes.GetOne<T>(
-            TypeTarget(element),
-            inherit);
+        where T : Attribute
+    {
+#if NETCRANE
+        ArgumentNullException.ThrowIfNull(element);
+        return element is Type t ? RuntimeCustomAttributes.GetOne<T>(t, inherit) : null;
+#else
+        return RuntimeCustomAttributes.GetOne<T>(TypeTarget(element), inherit);
+#endif
+    }
 
-    public static IEnumerable<Attribute> GetCustomAttributes(this MemberInfo element) =>
+    public static IEnumerable<Attribute> GetCustomAttributes(this MemberInfo element)
+    {
+#if NETCRANE
+        ArgumentNullException.ThrowIfNull(element);
+        return Array.Empty<Attribute>();
+#else
         throw UnsupportedUnfiltered();
+#endif
+    }
 
     public static IEnumerable<Attribute> GetCustomAttributes(
         this MemberInfo element,
-        bool inherit) => throw UnsupportedUnfiltered();
+        bool inherit)
+    {
+#if NETCRANE
+        ArgumentNullException.ThrowIfNull(element);
+        return Array.Empty<Attribute>();
+#else
+        throw UnsupportedUnfiltered();
+#endif
+    }
 
     public static IEnumerable<Attribute> GetCustomAttributes(
         this MemberInfo element,
@@ -47,10 +74,16 @@ public static partial class CustomAttributeExtensions
     public static IEnumerable<Attribute> GetCustomAttributes(
         this MemberInfo element,
         Type attributeType,
-        bool inherit) => RuntimeCustomAttributes.GetMany(
-            TypeTarget(element),
-            AttributeFilter(attributeType),
-            inherit);
+        bool inherit)
+    {
+        var filter = AttributeFilter(attributeType);
+#if NETCRANE
+        ArgumentNullException.ThrowIfNull(element);
+        return element is Type t ? RuntimeCustomAttributes.GetMany(t, filter, inherit) : Array.Empty<Attribute>();
+#else
+        return RuntimeCustomAttributes.GetMany(TypeTarget(element), filter, inherit);
+#endif
+    }
 
     public static IEnumerable<T> GetCustomAttributes<T>(this MemberInfo element)
         where T : Attribute => GetCustomAttributes<T>(element, inherit: true);
@@ -58,9 +91,15 @@ public static partial class CustomAttributeExtensions
     public static IEnumerable<T> GetCustomAttributes<T>(
         this MemberInfo element,
         bool inherit)
-        where T : Attribute => RuntimeCustomAttributes.GetMany<T>(
-            TypeTarget(element),
-            inherit);
+        where T : Attribute
+    {
+#if NETCRANE
+        ArgumentNullException.ThrowIfNull(element);
+        return element is Type t ? RuntimeCustomAttributes.GetMany<T>(t, inherit) : Array.Empty<T>();
+#else
+        return RuntimeCustomAttributes.GetMany<T>(TypeTarget(element), inherit);
+#endif
+    }
 
     public static bool IsDefined(this MemberInfo element, Type attributeType) =>
         IsDefined(element, attributeType, inherit: true);
@@ -68,18 +107,30 @@ public static partial class CustomAttributeExtensions
     public static bool IsDefined(
         this MemberInfo element,
         Type attributeType,
-        bool inherit) => RuntimeCustomAttributes.IsDefined(
-            TypeTarget(element),
-            AttributeFilter(attributeType),
-            inherit);
+        bool inherit)
+    {
+        var filter = AttributeFilter(attributeType);
+#if NETCRANE
+        ArgumentNullException.ThrowIfNull(element);
+        return element is Type t && RuntimeCustomAttributes.IsDefined(t, filter, inherit);
+#else
+        return RuntimeCustomAttributes.IsDefined(TypeTarget(element), filter, inherit);
+#endif
+    }
 
     internal static Attribute[] GetCustomAttributesArray(
         MemberInfo element,
         Type attributeType,
-        bool inherit) => RuntimeCustomAttributes.GetMany(
-            TypeTarget(element),
-            AttributeFilter(attributeType),
-            inherit);
+        bool inherit)
+    {
+        var filter = AttributeFilter(attributeType);
+#if NETCRANE
+        ArgumentNullException.ThrowIfNull(element);
+        return element is Type t ? RuntimeCustomAttributes.GetMany(t, filter, inherit) : Array.Empty<Attribute>();
+#else
+        return RuntimeCustomAttributes.GetMany(TypeTarget(element), filter, inherit);
+#endif
+    }
 
     private static Type TypeTarget(MemberInfo element)
     {

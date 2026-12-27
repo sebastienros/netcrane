@@ -19,6 +19,19 @@ namespace System.Runtime.InteropServices
         internal static bool IsPinnable(object? obj) =>
             obj is null || !RuntimeHelpers.ObjectContainsReferences(obj);
 
+#if NETCRANE
+        public static int GetLastPInvokeError() => WebAssembly.NetCraneNative.GetLastPInvokeError();
+
+        public static void SetLastPInvokeError(int error) => WebAssembly.NetCraneNative.SetLastPInvokeError(error);
+
+        public static string GetPInvokeErrorMessage(int error) => Interop.Sys.StrError(error);
+
+        public static string GetLastPInvokeErrorMessage() => GetPInvokeErrorMessage(GetLastPInvokeError());
+
+        public static int GetLastSystemError() => WebAssembly.NetCraneNative.GetErrno();
+
+        public static void SetLastSystemError(int error) => WebAssembly.NetCraneNative.SetErrno(error);
+#else
         // Native AOT's (PInvokeMarshal.t_lastError): the value LibraryImport's generated code stores after a call with
         // SetLastError. A thread-static there; NetWasm has one thread.
         private static int s_lastPInvokeError;
@@ -39,6 +52,7 @@ namespace System.Runtime.InteropServices
 
         public static void SetLastSystemError(int error) =>
             Interop.Sys.SetLastError(Interop.Sys.ConvertErrorPlatformToPal(error));
+#endif
 
         // Upstream's NativeAOT and Mono body: there are no Windows exception pointers.
         public static IntPtr GetExceptionPointers()

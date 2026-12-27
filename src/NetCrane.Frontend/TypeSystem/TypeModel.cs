@@ -43,6 +43,7 @@ public sealed class LoadedAssembly
 public abstract class TypeDesc : IEquatable<TypeDesc>
 {
     public abstract string FullName { get; }
+    public virtual string UniqueKey => FullName;
     public virtual PrimitiveKind Primitive => PrimitiveKind.None;
     public virtual bool IsValueType => false;
     public virtual bool IsEnum => false;
@@ -84,6 +85,7 @@ public sealed class DefinedTypeDesc : TypeDesc
     public required TypeDesc[] TypeArgs { get; init; }
     public required TypeAttributes Attributes { get; init; }
     public DefinedTypeDesc? DeclaringType { get; init; }
+    public int GenericParameterCount { get; init; }
 
     private PrimitiveKind _primitive = PrimitiveKind.None;
     private bool _isValueType;
@@ -92,6 +94,7 @@ public sealed class DefinedTypeDesc : TypeDesc
     private bool _isByRefLike;
     private DefinedTypeDesc? _enumUnderlyingType;
     private string? _fullName;
+    private string? _uniqueKey;
     private int _hashCode;
 
     public override PrimitiveKind Primitive => _primitive;
@@ -104,12 +107,14 @@ public sealed class DefinedTypeDesc : TypeDesc
     public override bool IsByRefLike => _isByRefLike;
     public DefinedTypeDesc? EnumUnderlyingType => _enumUnderlyingType;
     public bool IsGenericInstance => TypeArgs.Length > 0;
+    public bool IsGenericTypeDefinition => GenericParameterCount > TypeArgs.Length;
     public bool IsNullable => Namespace == "System" && Name == "Nullable`1" && TypeArgs.Length == 1;
 
     public override bool ContainsGenericParameters
     {
         get
         {
+            if (GenericParameterCount > TypeArgs.Length) return true;
             foreach (var t in TypeArgs)
             {
                 if (t.ContainsGenericParameters) return true;
@@ -151,6 +156,20 @@ public sealed class DefinedTypeDesc : TypeDesc
                 _fullName = $"{baseName}<{string.Join(", ", TypeArgs.Select(a => a.FullName))}>";
             }
             return _fullName;
+        }
+    }
+
+    public override string UniqueKey
+    {
+        get
+        {
+            if (_uniqueKey is not null) return _uniqueKey;
+            int tok = System.Reflection.Metadata.Ecma335.MetadataTokens.GetToken(Handle);
+            string baseKey = $"[{Assembly.Index}:{tok:x8}]{BaseFullName}";
+            _uniqueKey = TypeArgs.Length == 0
+                ? baseKey
+                : $"{baseKey}<{string.Join(", ", TypeArgs.Select(a => a.UniqueKey))}>";
+            return _uniqueKey;
         }
     }
 
@@ -203,6 +222,7 @@ public sealed class SzArrayTypeDesc : TypeDesc
     public TypeDesc ElementType { get; }
     public SzArrayTypeDesc(TypeDesc elementType) => ElementType = elementType;
     public override string FullName => $"{ElementType.FullName}[]";
+    public override string UniqueKey => $"{ElementType.UniqueKey}[]";
     public override bool IsSzArray => true;
     public override bool IsSealed => true;
     public override bool ContainsGenericParameters => ElementType.ContainsGenericParameters;
@@ -221,6 +241,7 @@ public sealed class MdArrayTypeDesc : TypeDesc
     public int Rank { get; }
     public MdArrayTypeDesc(TypeDesc elementType, int rank) { ElementType = elementType; Rank = rank; }
     public override string FullName => $"{ElementType.FullName}[{new string(',', Math.Max(0, Rank - 1))}]";
+    public override string UniqueKey => $"{ElementType.UniqueKey}[{new string(',', Math.Max(0, Rank - 1))}]";
     public override bool IsMdArray => true;
     public override bool IsSealed => true;
     public override bool ContainsGenericParameters => ElementType.ContainsGenericParameters;
@@ -238,6 +259,7 @@ public sealed class ByRefTypeDesc : TypeDesc
     public TypeDesc ElementType { get; }
     public ByRefTypeDesc(TypeDesc elementType) => ElementType = elementType;
     public override string FullName => $"{ElementType.FullName}&";
+    public override string UniqueKey => $"{ElementType.UniqueKey}&";
     public override bool IsByRef => true;
     public override bool ContainsGenericParameters => ElementType.ContainsGenericParameters;
     public override TypeDesc Substitute(GenericContext ctx)
@@ -254,6 +276,7 @@ public sealed class PointerTypeDesc : TypeDesc
     public TypeDesc ElementType { get; }
     public PointerTypeDesc(TypeDesc elementType) => ElementType = elementType;
     public override string FullName => $"{ElementType.FullName}*";
+    public override string UniqueKey => $"{ElementType.UniqueKey}*";
     public override bool IsPointer => true;
     public override bool ContainsGenericParameters => ElementType.ContainsGenericParameters;
     public override TypeDesc Substitute(GenericContext ctx)
@@ -275,6 +298,7 @@ public sealed class FunctionPointerTypeDesc : TypeDesc
         ParamTypes = paramTypes;
     }
     public override string FullName => $"delegate*<{string.Join(", ", ParamTypes.Select(p => p.FullName).Append(ReturnType.FullName))}>";
+    public override string UniqueKey => $"delegate*<{string.Join(", ", ParamTypes.Select(p => p.UniqueKey).Append(ReturnType.UniqueKey))}>";
     public override bool IsPointer => true;
     public override bool ContainsGenericParameters => ReturnType.ContainsGenericParameters || ParamTypes.Any(p => p.ContainsGenericParameters);
     public override TypeDesc Substitute(GenericContext ctx)
@@ -340,6 +364,7 @@ public sealed class MethodDesc : IEquatable<MethodDesc>
     public required bool HasThis { get; init; }
     public string? DllImportModule { get; init; }
     public string? DllImportEntryPoint { get; init; }
+    public bool DllImportSetLastError { get; init; }
     public bool IsSyntheticArrayMethod { get; init; }
 
     public bool IsStatic => !HasThis;
@@ -364,13 +389,23 @@ public sealed class MethodDesc : IEquatable<MethodDesc>
         }
     }
 
+    public string UniqueDisplayName
+    {
+        get
+        {
+            string margs = MethodTypeArgs.Length > 0 ? $"<{string.Join(",", MethodTypeArgs.Select(a => a.UniqueKey))}>" : "";
+            int mtok = Handle.IsNil ? 0 : System.Reflection.Metadata.Ecma335.MetadataTokens.GetToken(Handle);
+            return $"[{Assembly.Index}:{mtok:x8}]{DeclaringType.UniqueKey}::{Name}{margs}({string.Join(",", ParamTypes.Select(p => p.UniqueKey))})->{ReturnType.UniqueKey}";
+        }
+    }
+
     public string SymbolName => _symbolName ??= ComputeSymbolName();
 
     private string ComputeSymbolName()
     {
         // Deterministic, valid ELF symbol name with stable 64-bit FNV-1a hash suffix to avoid collisions
         ulong h = 14695981039346656037UL;
-        foreach (char c in FullDisplayName)
+        foreach (char c in UniqueDisplayName)
         {
             h ^= c;
             h *= 1099511628211UL;
@@ -439,7 +474,7 @@ public sealed class FieldDesc : IEquatable<FieldDesc>
     public required TypeDesc FieldType { get; init; }
     public required FieldAttributes Attributes { get; init; }
     public int? ExplicitOffset { get; init; }
-    public byte[]? RvaData { get; init; }
+    public int FieldRva { get; init; }
 
     public bool IsStatic => (Attributes & FieldAttributes.Static) != 0;
     public bool IsLiteral => (Attributes & FieldAttributes.Literal) != 0;
@@ -449,10 +484,11 @@ public sealed class FieldDesc : IEquatable<FieldDesc>
     {
         get
         {
-            string key = $"{DeclaringType.FullName}::{Name}";
-            uint h = 2166136261u;
-            foreach (char c in key) { h ^= c; h *= 16777619u; }
-            return $"nc_sf_{Sanitize(Name)}_{h:x8}";
+            int ftok = System.Reflection.Metadata.Ecma335.MetadataTokens.GetToken(Handle);
+            string key = $"[{Assembly.Index}:{ftok:x8}]{DeclaringType.UniqueKey}::{Name}";
+            ulong h = 14695981039346656037UL;
+            foreach (char c in key) { h ^= c; h *= 1099511628211UL; }
+            return $"nc_sf_{Sanitize(Name)}_{h:x16}";
         }
     }
 

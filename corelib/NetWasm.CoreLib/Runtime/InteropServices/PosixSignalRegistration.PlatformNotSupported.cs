@@ -13,7 +13,11 @@ namespace System.Runtime.InteropServices
 
         [DynamicDependency("#ctor")] // Prevent the private ctor and the IDisposable implementation from getting linked away
         private static PosixSignalRegistration Register(PosixSignal signal, Action<PosixSignalContext> handler) =>
+#if NETCRANE
+            new PosixSignalRegistration(new Token(signal, handler));
+#else
             throw new PlatformNotSupportedException();
+#endif
 
         partial void Unregister();
     }

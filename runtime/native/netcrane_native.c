@@ -799,6 +799,66 @@ int32_t netcrane_fs_listdir(const uint8_t *path, int32_t path_len, uint8_t *out_
 #endif
 }
 
+int32_t netcrane_fs_readlink(const uint8_t *path, int32_t path_len, uint8_t *out_buf, int32_t cap)
+{
+    char cpath[PATH_MAX];
+    if (!copy_cpath(path, path_len, cpath, sizeof(cpath))) return -EINVAL;
+#if defined(_WIN32)
+    (void)out_buf; (void)cap;
+    return -EINVAL;
+#else
+    if (out_buf == NULL || cap <= 0) return -EINVAL;
+    ssize_t n = readlink(cpath, (char *)out_buf, (size_t)cap);
+    return n < 0 ? nc_neg_errno(errno) : (int32_t)n;
+#endif
+}
+
+int32_t netcrane_fs_symlink(const uint8_t *path, int32_t path_len, const uint8_t *target, int32_t target_len)
+{
+    char cpath[PATH_MAX], ctarget[PATH_MAX];
+    if (!copy_cpath(path, path_len, cpath, sizeof(cpath)) ||
+        !copy_cpath(target, target_len, ctarget, sizeof(ctarget))) return -EINVAL;
+#if defined(_WIN32)
+    return -EINVAL;
+#else
+    return symlink(ctarget, cpath) < 0 ? nc_neg_errno(errno) : 0;
+#endif
+}
+
+int32_t netcrane_fs_settimes(const uint8_t *path, int32_t path_len, int32_t set_atime, int64_t atime_ticks, int32_t set_mtime, int64_t mtime_ticks)
+{
+    char cpath[PATH_MAX];
+    if (!copy_cpath(path, path_len, cpath, sizeof(cpath))) return -EINVAL;
+#if defined(_WIN32)
+    (void)set_atime; (void)atime_ticks; (void)set_mtime; (void)mtime_ticks;
+    return 0;
+#else
+    const int64_t unix_epoch_ticks = 621355968000000000LL;
+    struct timespec ts[2];
+    if (set_atime) {
+        int64_t rel = atime_ticks - unix_epoch_ticks;
+        ts[0].tv_sec = (time_t)(rel / 10000000LL);
+        long rem = (long)(rel % 10000000LL);
+        if (rem < 0) { ts[0].tv_sec -= 1; rem += 10000000L; }
+        ts[0].tv_nsec = rem * 100L;
+    } else {
+        ts[0].tv_sec = 0;
+        ts[0].tv_nsec = UTIME_OMIT;
+    }
+    if (set_mtime) {
+        int64_t rel = mtime_ticks - unix_epoch_ticks;
+        ts[1].tv_sec = (time_t)(rel / 10000000LL);
+        long rem = (long)(rel % 10000000LL);
+        if (rem < 0) { ts[1].tv_sec -= 1; rem += 10000000L; }
+        ts[1].tv_nsec = rem * 100L;
+    } else {
+        ts[1].tv_sec = 0;
+        ts[1].tv_nsec = UTIME_OMIT;
+    }
+    return utimensat(AT_FDCWD, cpath, ts, 0) < 0 ? nc_neg_errno(errno) : 0;
+#endif
+}
+
 // ============================================================================
 // Portable OS Threading & Recursive Monitor Primitives
 // ============================================================================
@@ -1258,6 +1318,49 @@ void netcrane_cctor_run(volatile int32_t *state, void (*cctor_fn)(void))
     __atomic_store_n(state, 2, __ATOMIC_RELEASE);
     nc_cond_broadcast(&g_cctor_cv);
     nc_mutex_unlock(&g_cctor_mu);
+}
+
+// ============================================================================
+// OS errno & thread-local P/Invoke last error helpers
+// ============================================================================
+
+static NC_THREAD_LOCAL int32_t g_tls_last_pinvoke_error = 0;
+
+int32_t netcrane_get_errno(void)
+{
+#if defined(_WIN32)
+    return (int32_t)GetLastError();
+#else
+    return (int32_t)errno;
+#endif
+}
+
+void netcrane_set_errno(int32_t value)
+{
+#if defined(_WIN32)
+    SetLastError((DWORD)value);
+#else
+    errno = (int)value;
+#endif
+}
+
+int32_t netcrane_get_last_pinvoke_error(void)
+{
+    return g_tls_last_pinvoke_error;
+}
+
+void netcrane_set_last_pinvoke_error(int32_t value)
+{
+    g_tls_last_pinvoke_error = value;
+}
+
+int32_t netcrane_getpid(void)
+{
+#if defined(_WIN32)
+    return (int32_t)GetCurrentProcessId();
+#else
+    return (int32_t)getpid();
+#endif
 }
 
 // ============================================================================

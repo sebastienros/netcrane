@@ -166,7 +166,7 @@ struct CompiledFunc {
 }
 
 pub fn compile_module(
-    ncir: &NcirModule,
+    mut ncir: NcirModule,
     opt_override: Option<&str>,
     emit_clif: bool,
     target_triple: Option<&str>,
@@ -246,6 +246,8 @@ pub fn compile_module(
             .map_err(|e| format!("Failed to declare extern func '{}': {e}", ext.name))?;
         func_ids.insert(ext.name.clone(), id);
     }
+    // Extern declarations are no longer needed once registered in the module
+    ncir.extern_funcs = Vec::new();
 
     // 2. Declare all defined functions
     for f in &ncir.functions {
@@ -283,14 +285,14 @@ pub fn compile_module(
 
     // 4. Define data objects with contents and relocations
     let mut data_desc = DataDescription::new();
-    for d in &ncir.data_objects {
+    for d in std::mem::take(&mut ncir.data_objects) {
         if d.imported {
             continue;
         }
         data_desc.clear();
         data_desc.set_align(d.align.max(1));
-        if let Some(ref raw) = d.bytes_raw {
-            data_desc.define(raw.clone().into_boxed_slice());
+        if let Some(raw) = d.bytes_raw {
+            data_desc.define(raw.into_boxed_slice());
         } else if let Some(ref b64) = d.bytes_b64 {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64)
@@ -332,95 +334,108 @@ pub fn compile_module(
             .map_err(|e| format!("Failed to define data '{}': {e}", d.name))?;
     }
 
-    // 5. Lower and compile all functions in parallel across CPU cores via rayon!
-    let compiled_funcs: Vec<CompiledFunc> = {
-        let decls = module.declarations();
-        let func_ids_ref = &func_ids;
-        let data_ids_ref = &data_ids;
-        let isa_ref = &*isa;
-
-        ncir.functions
-            .par_iter()
-            .map_init(
-                || (Context::new(), FunctionBuilderContext::new(), ControlPlane::default()),
-                |(ctx, fb_ctx, ctrl_plane), f| -> Result<CompiledFunc, String> {
-                    ctx.clear();
-                    ctx.func.signature = Signature::new(default_cc);
-                    let fid = func_ids_ref[&f.name];
-                    for &p in &f.params {
-                        ctx.func
-                            .signature
-                            .params
-                            .push(AbiParam::new(to_clif_type(p, ptr_ty)));
-                    }
-                    for &r in &f.returns {
-                        ctx.func
-                            .signature
-                            .returns
-                            .push(AbiParam::new(to_clif_type(r, ptr_ty)));
-                    }
-
-                    lower_function(
-                        f,
-                        decls,
-                        frontend_config,
-                        ctx,
-                        fb_ctx,
-                        func_ids_ref,
-                        data_ids_ref,
-                        ptr_ty,
-                        default_cc,
-                        allow_colocated,
-                    )?;
-
-                    let clif = if emit_clif {
-                        let mut s = String::new();
-                        let _ = writeln!(s, "; function {}", f.name);
-                        let _ = writeln!(s, "{}", ctx.func.display());
-                        Some(s)
-                    } else {
-                        None
-                    };
-
-                    ctx.compile(isa_ref, ctrl_plane)
-                        .map_err(|e| format!("Cranelift compilation failed for '{}': {e:?}", f.name))?;
-                    let compiled = ctx.compiled_code().unwrap();
-                    let alignment = compiled.buffer.min_alignment as u64;
-                    let buffer = &compiled.buffer;
-                    let relocs = buffer
-                        .relocs()
-                        .iter()
-                        .map(|reloc| ModuleReloc::from_mach_reloc(reloc, &ctx.func, fid))
-                        .collect::<Vec<_>>();
-                    let bytes = buffer.data().to_vec();
-
-                    Ok(CompiledFunc {
-                        fid,
-                        name: f.name.clone(),
-                        alignment,
-                        bytes,
-                        relocs,
-                        clif,
-                    })
-                },
-            )
-            .collect::<Result<Vec<_>, String>>()?
-    };
-
+    // 5. Lower and compile functions in bounded chunks across CPU cores via rayon so peak RAM stays low
     let mut clif_out = if emit_clif {
         Some(String::with_capacity(64 * 1024))
     } else {
         None
     };
 
-    for cf in compiled_funcs {
-        if let (Some(buf), Some(txt)) = (clif_out.as_mut(), cf.clif) {
-            buf.push_str(&txt);
+    const CHUNK_SIZE: usize = 8192;
+    let mut remaining = std::mem::take(&mut ncir.functions);
+    remaining.reverse();
+    while !remaining.is_empty() {
+        let split_idx = remaining.len().saturating_sub(CHUNK_SIZE);
+        let mut chunk = remaining.split_off(split_idx);
+        chunk.reverse();
+
+        let compiled_chunk: Vec<CompiledFunc> = {
+            let decls = module.declarations();
+            let func_ids_ref = &func_ids;
+            let data_ids_ref = &data_ids;
+            let isa_ref = &*isa;
+
+            chunk
+                .par_iter()
+                .map_init(
+                    || (Context::new(), FunctionBuilderContext::new(), ControlPlane::default()),
+                    |(ctx, fb_ctx, ctrl_plane), f| -> Result<CompiledFunc, String> {
+                        ctx.clear();
+                        ctx.func.signature = Signature::new(default_cc);
+                        let fid = func_ids_ref[&f.name];
+                        for &p in &f.params {
+                            ctx.func
+                                .signature
+                                .params
+                                .push(AbiParam::new(to_clif_type(p, ptr_ty)));
+                        }
+                        for &r in &f.returns {
+                            ctx.func
+                                .signature
+                                .returns
+                                .push(AbiParam::new(to_clif_type(r, ptr_ty)));
+                        }
+
+                        lower_function(
+                            f,
+                            decls,
+                            frontend_config,
+                            ctx,
+                            fb_ctx,
+                            func_ids_ref,
+                            data_ids_ref,
+                            ptr_ty,
+                            default_cc,
+                            allow_colocated,
+                        )?;
+
+                        let clif = if emit_clif {
+                            let mut s = String::new();
+                            let _ = writeln!(s, "; function {}", f.name);
+                            let _ = writeln!(s, "{}", ctx.func.display());
+                            Some(s)
+                        } else {
+                            None
+                        };
+
+                        ctx.compile(isa_ref, ctrl_plane)
+                            .map_err(|e| format!("Cranelift compilation failed for '{}': {e:?}", f.name))?;
+                        let compiled = ctx.compiled_code().unwrap();
+                        let alignment = compiled.buffer.min_alignment as u64;
+                        let buffer = &compiled.buffer;
+                        let relocs = buffer
+                            .relocs()
+                            .iter()
+                            .map(|reloc| ModuleReloc::from_mach_reloc(reloc, &ctx.func, fid))
+                            .collect::<Vec<_>>();
+                        let bytes = buffer.data().to_vec();
+
+                        Ok(CompiledFunc {
+                            fid,
+                            name: f.name.clone(),
+                            alignment,
+                            bytes,
+                            relocs,
+                            clif,
+                        })
+                    },
+                )
+                .collect::<Result<Vec<_>, String>>()?
+        };
+        drop(chunk);
+
+        for cf in compiled_chunk {
+            if let (Some(buf), Some(txt)) = (clif_out.as_mut(), cf.clif) {
+                buf.push_str(&txt);
+            }
+            module
+                .define_function_bytes(cf.fid, cf.alignment, &cf.bytes, &cf.relocs)
+                .map_err(|e| format!("Failed to emit object bytes for '{}': {e:?}", cf.name))?;
         }
-        module
-            .define_function_bytes(cf.fid, cf.alignment, &cf.bytes, &cf.relocs)
-            .map_err(|e| format!("Failed to emit object bytes for '{}': {e:?}", cf.name))?;
     }
+    drop(remaining);
+    drop(func_ids);
+    drop(data_ids);
 
     let product = module.finish();
     let object_bytes = product
@@ -1597,7 +1612,7 @@ mod tests {
             ("aarch64-pc-windows-msvc", &[0x64, 0xaa][..]),
         ];
         for (triple, expected_magic) in targets {
-            let out = compile_module(&ncir, Some("speed"), true, Some(triple))
+            let out = compile_module(ncir.clone(), Some("speed"), true, Some(triple))
                 .unwrap_or_else(|e| panic!("Failed to compile for {triple}: {e}"));
             assert!(
                 out.object_bytes.starts_with(expected_magic),
@@ -1649,7 +1664,7 @@ mod tests {
             "aarch64-pc-windows-msvc",
         ];
         for triple in targets {
-            let out = compile_module(&ncir, Some("speed"), true, Some(triple))
+            let out = compile_module(ncir.clone(), Some("speed"), true, Some(triple))
                 .unwrap_or_else(|e| panic!("Atomics failed for {triple}: {e}"));
             let clif = out.clif_text.as_deref().unwrap_or("");
             assert!(clif.contains("atomic_rmw"), "missing atomic_rmw for {triple}");
@@ -1746,7 +1761,7 @@ mod tests {
             "aarch64-pc-windows-msvc",
         ];
         for triple in targets {
-            let out = compile_module(&ncir, Some("speed"), true, Some(triple))
+            let out = compile_module(ncir.clone(), Some("speed"), true, Some(triple))
                 .unwrap_or_else(|e| panic!("v128 SIMD failed for {triple}: {e}"));
             let clif = out.clif_text.as_deref().unwrap_or("");
             assert!(clif.contains("f32x4"), "missing f32x4 for {triple}");

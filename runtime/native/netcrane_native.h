@@ -77,6 +77,9 @@ int32_t netcrane_fs_rmdir(const uint8_t *path, int32_t path_len);
 int32_t netcrane_fs_rename(const uint8_t *old_path, int32_t old_len, const uint8_t *new_path, int32_t new_len);
 int32_t netcrane_fs_exists(const uint8_t *path, int32_t path_len);
 int32_t netcrane_fs_listdir(const uint8_t *path, int32_t path_len, uint8_t *out_buf, int32_t cap);
+int32_t netcrane_fs_readlink(const uint8_t *path, int32_t path_len, uint8_t *out_buf, int32_t cap);
+int32_t netcrane_fs_symlink(const uint8_t *path, int32_t path_len, const uint8_t *target, int32_t target_len);
+int32_t netcrane_fs_settimes(const uint8_t *path, int32_t path_len, int32_t set_atime, int64_t atime_ticks, int32_t set_mtime, int64_t mtime_ticks);
 
 // Cooperative GC threading hooks (implemented in native_runtime.c)
 extern volatile int32_t netcrane_gc_stop_requested;
@@ -105,6 +108,13 @@ int32_t netcrane_monitor_pulse_all(int64_t handle);
 
 // Thread-safe static constructor (.cctor) guard
 void netcrane_cctor_run(volatile int32_t *state, void (*cctor_fn)(void));
+
+// OS errno and thread-local P/Invoke last error helpers
+int32_t netcrane_get_errno(void);
+void netcrane_set_errno(int32_t value);
+int32_t netcrane_get_last_pinvoke_error(void);
+void netcrane_set_last_pinvoke_error(int32_t value);
+int32_t netcrane_getpid(void);
 
 // Native runtime entry point implemented by the compiled application object
 extern int32_t netcrane_managed_main(void);
