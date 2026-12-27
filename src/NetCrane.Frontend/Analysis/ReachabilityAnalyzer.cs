@@ -554,7 +554,15 @@ public sealed class ReachabilityAnalyzer
         // Special intrinsic reachability hooks!
         ScanIntrinsicDependencies(method);
 
-        if (method.IsInternalCall || method.IsPInvoke || method.IsRuntimeImpl) return;
+        if (method.IsPInvoke)
+        {
+            if (Lowering.IntrinsicLowerer.IsNonTargetOsPInvoke(method, _u.CoreLib) || method.ReturnType.IsStruct)
+            {
+                MarkCoreExceptionReachable("System.PlatformNotSupportedException");
+            }
+            return;
+        }
+        if (method.IsInternalCall || method.IsRuntimeImpl) return;
 
         // Skip scanning body of methods completely replaced by intrinsics
         if (IsReplacedIntrinsic(method)) return;

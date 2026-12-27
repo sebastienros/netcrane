@@ -54,11 +54,19 @@ public static class IntrinsicLowerer
         return fn;
     }
 
-    private static bool IsNonTargetOsPInvoke(string? module)
+    public static bool IsNonTargetOsPInvoke(MethodDesc method, LoadedAssembly coreLib) =>
+        IsNonTargetOsPInvoke(
+            method.DllImportModule,
+            isCoreLib: method.Assembly == coreLib,
+            isLinux: OperatingSystem.IsLinux(),
+            isMacOs: OperatingSystem.IsMacOS(),
+            isWindows: OperatingSystem.IsWindows());
+
+    public static bool IsNonTargetOsPInvoke(string? module, bool isCoreLib, bool isLinux, bool isMacOs, bool isWindows)
     {
         if (string.IsNullOrEmpty(module)) return true;
         if (string.Equals(module, "QCall", StringComparison.OrdinalIgnoreCase)) return true;
-        if (OperatingSystem.IsLinux())
+        if (isLinux)
         {
             if (module.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
                 module.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase) ||
@@ -68,18 +76,23 @@ public static class IntrinsicLowerer
                 string.Equals(module, "libSystem", StringComparison.OrdinalIgnoreCase))
                 return true;
         }
-        else if (OperatingSystem.IsMacOS())
+        else if (isMacOs)
         {
             if (module.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                module.EndsWith(".so", StringComparison.OrdinalIgnoreCase) ||
                 module.StartsWith("api-ms-", StringComparison.OrdinalIgnoreCase))
                 return true;
         }
-        else if (OperatingSystem.IsWindows())
+        else if (isWindows)
         {
+            // NetWasm.CoreLib declares standard C math functions (sin, cos, pow, ...) in RuntimeImports.Libm.cs
+            // via [LibraryImport("libc")], which link directly against MSVC UCRT on Windows.
             if (module.EndsWith(".so", StringComparison.OrdinalIgnoreCase) ||
                 module.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(module, "libc", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(module, "libproc", StringComparison.OrdinalIgnoreCase))
+                module.StartsWith("/System/Library/", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(module, "libproc", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(module, "libSystem", StringComparison.OrdinalIgnoreCase) ||
+                (!isCoreLib && string.Equals(module, "libc", StringComparison.OrdinalIgnoreCase)))
                 return true;
         }
         return false;
@@ -89,7 +102,7 @@ public static class IntrinsicLowerer
     {
         var fn = BeginFunction(ctx, method, out var pVars);
 
-        if (IsNonTargetOsPInvoke(method.DllImportModule) || method.ReturnType.IsStruct)
+        if (IsNonTargetOsPInvoke(method, ctx.Universe.CoreLib) || method.ReturnType.IsStruct)
         {
             fn.Call(ctx.GetColdThrowHelper("System.PlatformNotSupportedException"), false);
             fn.Trap(11);
